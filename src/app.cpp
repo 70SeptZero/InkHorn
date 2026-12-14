@@ -1,12 +1,15 @@
 #include "app.hpp"
 #include "app_paths.hpp"
 #include "core.hpp"
+#include "display_diagnostics.hpp"
+#include "document_dialogs.hpp"
 #include "input_diagnostics.hpp"
 #include "ink_tiles.hpp"
 #include "interaction.hpp"
 #include "pdf_engine.hpp"
 #include "pen_input.hpp"
 #include "runtime_trace.hpp"
+#include "reader_navigation.hpp"
 #include "shortcuts.hpp"
 #include "storage.hpp"
 #include "ui.hpp"
@@ -18,6 +21,7 @@
 #include <dwmapi.h>
 #include <dwrite.h>
 #include <fstream>
+#include <iomanip>
 #include <optional>
 #include <set>
 #include <shellapi.h>
@@ -48,7 +52,32 @@ struct Session {
     bool fit{true}, hidden{}, saving{}, loading{true}, closing{}, preserveRecovery{}, fromRecent{};
     int page{}, pending{-1};
     uint64_t pendingTicket{};
-    std::map<int, CachedPage> cache;
+    std::map<int, CachedPage> cache, thumbnails;
+    ReaderNavigation reader;
+    bool whole{}, spread{}, printAllowed{}, outputBusy{};
+    int rotation{};
+    int columns() const { return spread ? 2 : 1; }
+    int rowStart(int i) const { return i / columns() * columns(); }
+    Size shown(int i) const { return turnedSize(pages[i], rotation); }
+    Size rowSize(int i) const {
+        i = rowStart(i);
+        Size row = shown(i);
+        if (spread && i + 1 < int(pages.size())) {
+            auto next = shown(i + 1);
+            row.w += next.w;
+            row.h = std::max(row.h, next.h);
+        }
+        return row;
+    }
+    double gap(int i) const { return spread && rowStart(i) + 1 < int(pages.size()) ? 14. : 0.; }
+    double rowWidth(int i) const { return rowSize(i).w * scale + gap(i); }
+    int selectionEnd{-1};
+    Point selectionTip{};
+    bool selects(int i) const {
+        return selectionPage >= 0 && i >= std::min(selectionPage, selectionEnd) &&
+               i <= std::max(selectionPage, selectionEnd);
+    }
+    mutable std::vector<double> pageOffsets;
     std::map<int, std::shared_ptr<PageText>> textCache;
     std::set<int> textErrors;
     int pendingText{-1}, searchPage{}, searchIndex{-1}, searchSkipped{};
@@ -73,6 +102,7 @@ struct App {
     HINSTANCE instance{};
     HWND window{}, pageEdit{}, zoomEdit{}, searchEdit{}, panel{};
     bool searchVisible{};
+    bool minimized{};
     static inline uint64_t nextTextTicket{1};
     HFONT font{};
     UINT fontDpi{};
@@ -125,6 +155,12 @@ struct App {
     HBRUSH fieldBackground{};
     HWND tooltips{};
     std::array<std::wstring, 10> tooltipLabels;
+    bool railHover{}, sidebarMoved{};
+    double railUntil{}, railGrab{}, sidebarStart{};
+    double lastScroll{};
+    uint64_t railDocument{};
+    int sidebarHover{-1};
+    Point selectionMouse{};
     bool popupDragging{}, toolbarDraggable{}, toolbarMoved{};
     enum class PanelKind { Tool, Functions, Files, Color, Settings } panelKind{PanelKind::Tool};
     Shortcuts shortcuts;
@@ -227,7 +263,7 @@ struct App {
     static constexpr double eraserWidth = 4;
     std::array<double, 6> widths{{1.5, 1.5, 1.5, eraserWidth, 12, 1.5}};
     Kind shapeKind{Kind::Rectangle};
-    enum class Gesture { None, Draw, Pan, Erase, Move, Toolbar, Text } gesture{Gesture::None};
+    enum class Gesture { None, Draw, Pan, Erase, Move, Toolbar, Text, Rail, Sidebar, Link } gesture{Gesture::None};
     Stroke workingStroke;
     std::vector<Stroke> erased;
     std::optional<uint64_t> selected;
@@ -325,10 +361,13 @@ struct App {
         return window && !closePrompt && !quitting && !titlePressed && gesture == Gesture::None && !activePointer &&
                !mouseContact && !penContact.active() &&
                std::none_of(sessions.begin(), sessions.end(), [](const Session &s) {
-                   return s.loading || s.saving || s.closing;
+                   return s.loading || s.saving || s.outputBusy || s.closing;
                });
     }
     void prepareTransfer(Session &session) {
+        cancelPreview(session);
+        session.reader.linkTicket = 0;
+        session.thumbnails.clear();
         engine->cancelRender(session.id);
         engine->cancelText(session.id);
         session.pending = session.pendingText = -1;
@@ -547,7 +586,7 @@ struct App {
         if (index < 0 || index >= int(sessions.size()) || closePrompt)
             return nullptr;
         auto &session = sessions[index];
-        if (session.loading || session.saving || session.closing) {
+        if (session.loading || session.saving || session.outputBusy || session.closing) {
             showToast(L"请等待文档打开或保存完成后再拆分");
             return nullptr;
         }
@@ -763,6 +802,9 @@ struct App {
     Session *doc() {
         return active >= 0 && active < int(sessions.size()) ? &sessions[active] : nullptr;
     }
+    const Session *doc() const {
+        return active >= 0 && active < int(sessions.size()) ? &sessions[active] : nullptr;
+    }
     double width() const {
         RECT r{};
         GetClientRect(window, &r);
@@ -783,7 +825,7 @@ struct App {
         return std::min(284.0, navigation().left - 16.0);
     }
     double fileLeft() const {
-        return 50;
+        return doc() ? 90 : 50;
     }
     size_t homeRecentCount() const {
         const auto card = homeCard();
@@ -987,17 +1029,21 @@ struct App {
     double toolsTop() const {
         return toolbarDraggable ? 24 : 8;
     }
+    double sidebarWidth() const {
+        const auto *s = doc();
+        return s && !s->loading && s->reader.open ? std::clamp(width() * .22, 206., 288.) : 0.;
+    }
     double paperLeft() const {
-        return leftHand ? 116 : 32;
+        return sidebarWidth() + (leftHand ? 116 : 32);
     }
     double paperRight() const {
         return width() - (leftHand ? 32 : 116);
     }
     D2D1_RECT_F toolbar() const {
         float w = 60, h = float(std::min(toolbarContentHeight(), std::max(140.0, bodyHeight() - 32)));
-        float x = leftHand ? 16 : float(width() - 72), y = float(header() + (bodyHeight() - h) / 2);
+        float x = leftHand ? float(sidebarWidth() + 16) : float(width() - 84), y = float(header() + (bodyHeight() - h) / 2);
         if (toolbarMoved) {
-            x = float(12 + toolbarAnchorX * std::max(0.0, width() - w - 24));
+            x = float(sidebarWidth() + 12 + toolbarAnchorX * std::max(0.0, width() - sidebarWidth() - w - 36));
             y = float(header() + 12 + toolbarAnchorY * std::max(0.0, bodyHeight() - h - 24));
         }
         return D2D1::RectF(x, y, x + w, y + h);
@@ -1051,6 +1097,11 @@ struct App {
             return;
         const auto sb = searchBox();
         if (searchVisible && x >= sb.left && x <= sb.right && y >= sb.top && y <= sb.bottom) {
+            SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+            return;
+        }
+        if (rail().contains(x, y) || gesture == Gesture::Rail || readerHit(x, y) >= 0 ||
+            (x < sidebarWidth() && y >= header())) {
             SetCursor(LoadCursorW(nullptr, IDC_ARROW));
             return;
         }
@@ -1197,7 +1248,7 @@ struct App {
         refreshCursor();
     }
     void middleDown(double x, double y, bool precise = false) {
-        if (!doc() || doc()->loading || closePrompt || y < header() || toolbarContains(x, y) || penContact.active())
+        if (!doc() || doc()->loading || closePrompt || y < header() || x < sidebarWidth() || toolbarContains(x, y) || penContact.active())
             return;
         const auto search = searchBox();
         if (searchVisible && x >= search.left && x <= search.right && y >= search.top && y <= search.bottom)
@@ -1245,9 +1296,392 @@ struct App {
             invalidate();
         }
     }
+    DocumentRail rail() const {
+        const double view = bodyHeight();
+        return {width(), header() + 8, height() - 8, view,
+                doc() && !doc()->loading ? std::max(0., totalHeight() - view + 20) : 0., doc() ? doc()->scroll : 0.};
+    }
+    void dragRail(double y) {
+        doc()->scroll = rail().scrollAt(y, railGrab);
+        clampScroll();
+        requestPage();
+        invalidate();
+    }
+    void paintRail() {
+        bool activeRail = railHover || gesture == Gesture::Rail;
+        if (!activeRail && inputTime() >= railUntil) return;
+        auto r = rail();
+        if (!r.enabled()) return;
+        float x = float(r.left + 6), w = activeRail ? 4.f : 2.5f;
+        if (activeRail)
+            rect({x - 5, float(r.top), x + 5, float(r.bottom)}, {128, 144, 170, 36}, 5);
+        rect({x - w, float(r.position), x + w, float(r.position + r.thumb)},
+             gesture == Gesture::Rail ? Theme::accent : Color{121, 137, 163, 205}, w);
+    }
+    static ReadingPosition position(const Session &s, double top) {
+        return {s.page, s.rotation, s.scale, (s.scroll - top) / s.scale, s.horizontal / s.scale,
+                s.fit, s.whole, s.spread};
+    }
+    void recordJump() {
+        auto &s = *doc();
+        auto &nav = s.reader;
+        if (nav.back.size() >= 128) nav.back.erase(nav.back.begin());
+        nav.back.push_back(position(s, topOf(s.page)));
+        nav.forward.clear();
+    }
+    void changeLayout(int rotation, bool spread) {
+        auto &s = *doc();
+        s.rotation = rotation;
+        s.spread = spread;
+        s.pageOffsets.clear();
+        inkValid = liveValid = false;
+        s.reader.linkTicket = 0;
+    }
+    void historyJump(bool forward) {
+        auto *s = doc();
+        if (!s || s->loading || gesture != Gesture::None) return;
+        auto &source = forward ? s->reader.forward : s->reader.back;
+        auto &dest = forward ? s->reader.back : s->reader.forward;
+        if (source.empty()) return;
+        dest.push_back(position(*s, topOf(s->page)));
+        auto p = source.back();
+        source.pop_back();
+        changeLayout(p.rotation, p.spread);
+        s->fit = p.fit;
+        s->whole = p.whole;
+        s->page = p.page;
+        s->scale = p.scale;
+        s->scroll = topOf(p.page) + p.offset * s->scale;
+        s->horizontal = p.horizontal * s->scale;
+        layout();
+        rememberView();
+    }
+    void viewCommand(int command) {
+        auto *s = doc();
+        if (!s || s->loading) return;
+        finishGesture();
+        recordJump();
+        int page = s->page;
+        int turn = (s->rotation + (command == 41 ? 1 : command == 44 ? 3 : 0)) % 4;
+        changeLayout(turn, command == 46 ? !s->spread : s->spread);
+        if (command == 4 || command == 45 || command == 46) {
+            s->fit = true;
+            s->whole = command == 45 || (command == 46 && s->whole);
+        }
+        s->horizontal = 0;
+        s->scroll = topOf(page) - 20;
+        layout();
+        rememberView();
+    }
+    void jump(Destination targetPage, bool bookmark = false, int markRotation = 0, bool centerNote = false) {
+        auto &s = *doc();
+        if (targetPage.page < 0 || targetPage.page >= int(s.pages.size())) return;
+        stopInertia();
+        endDriverPan();
+        recordJump();
+        s.reader.linkTicket = 0;
+        if (bookmark && s.rotation != markRotation) changeLayout(markRotation, s.spread);
+        s.page = targetPage.page;
+        if (s.fit) fitScale(s);
+        auto p = Point{targetPage.x, targetPage.y};
+        if (!bookmark && (p.x || p.y)) p = turnedPoint(p, s.pages[s.page], s.rotation);
+        s.scroll = topOf(s.page) + p.y * s.scale - (centerNote ? bodyHeight() * .28 : bookmark ? 0 : 20);
+        double left = !bookmark && s.spread && s.page % 2 ? s.shown(s.page - 1).w * s.scale + 14 : 0;
+        s.horizontal = std::clamp(left + p.x * s.scale - (centerNote ? (paperRight() - paperLeft()) * .2 : 0), 0.,
+                                  std::max(0., s.rowWidth(s.page) - (paperRight() - paperLeft())));
+        clampScroll();
+        requestPage();
+        updateFields();
+        rememberView();
+        invalidate();
+    }
+    double listTop() const {
+        return header() + (doc()->reader.tab == ReaderTab::Bookmarks ? 96 : 54);
+    }
+    D2D1_RECT_F readerButton(int i) const {
+        if (!i) return {48, 5, 82, 35};
+        float center = float(sidebarWidth() * (i - .5) / 4), y = float(header());
+        if (i == 5) return {12, y + 55, float(sidebarWidth() - 12), y + 89};
+        return {center - 22, y + 8, center + 22, y + 44};
+    }
+    int readerHit(double x, double y) const {
+        if (!doc() || doc()->loading) return -1;
+        for (int i = 0; i <= 5; ++i) {
+            if (i == 0 && !header()) continue;
+            if (i && !sidebarWidth()) break;
+            if (i == 5 && doc()->reader.tab != ReaderTab::Bookmarks) break;
+            auto r = readerButton(i);
+            if (x >= r.left && x < r.right && y >= r.top && y < r.bottom) return i;
+        }
+        return -1;
+    }
+    void readerTips() {
+        static const wchar_t *tips[]{L"展开或收起侧边栏", L"章节列表", L"个人书签", L"页面缩略图", L"批注列表", L"添加当前位置"};
+        for (int i = 0; i <= 5; ++i) {
+            TOOLINFOW info{sizeof(info)};
+            info.hwnd = window;
+            info.uId = UINT_PTR(20 + i);
+            bool exists = SendMessageW(tooltips, TTM_GETTOOLINFOW, 0, LPARAM(&info)) != 0;
+            info.uFlags = TTF_SUBCLASS | TTF_TRANSPARENT;
+            auto box = readerButton(i);
+            info.rect = {};
+            if (readerHit((box.left + box.right) / 2, (box.top + box.bottom) / 2) == i)
+                info.rect = {LONG(box.left * dpi()), LONG(box.top * dpi()), LONG(box.right * dpi()), LONG(box.bottom * dpi())};
+            info.lpszText = const_cast<wchar_t *>(tips[i]);
+            SendMessageW(tooltips, exists ? TTM_NEWTOOLRECTW : TTM_ADDTOOLW, 0, LPARAM(&info));
+        }
+    }
+    void paintReaderButton(int i) {
+        auto &nav = doc()->reader;
+        const auto box = readerButton(i);
+        const bool activeTab = i ? i == int(nav.tab) + 1 : nav.open;
+        if (!i || activeTab || hoverControl == 60 + i)
+            rect(box, activeTab ? tintSurface(Theme::accent) :
+                      hoverControl == 60 + i ? Color{230, 235, 245, 255} : Theme::inset, 10);
+        readerGlyph(target.Get(), brush.Get(), roundStyle.Get(), ReaderGlyph(i), box,
+                    activeTab ? Theme::accent : Theme::text);
+    }
+    void cancelPreview(Session &s) {
+        if (s.reader.pendingThumbnail >= 0) engine->cancelThumbnail(s.id);
+        s.reader.pendingThumbnail = -1;
+        s.reader.thumbnailTicket = 0;
+    }
+    std::pair<int, int> visibleRows() {
+        auto &s = *doc();
+        auto &nav = s.reader;
+        double viewport = std::max(0., height() - listTop() - 8);
+        if (nav.tab == ReaderTab::Notes) nav.listNotes(s.history);
+        nav.arrange(s.page, int(s.pages.size()), viewport);
+        return {int(nav.offset() / nav.rowHeight()),
+                std::min(nav.count(int(s.pages.size())), int(std::ceil((nav.offset() + viewport) / nav.rowHeight())))};
+    }
+    void requestThumbnail() {
+        if (smoke || !sidebarWidth() || presentationPaused() || windowMoving || closePrompt) return;
+        auto &s = *doc();
+        auto &nav = s.reader;
+        if (nav.tab != ReaderTab::Thumbnails) return;
+        auto [first, end] = visibleRows();
+        if (nav.pendingThumbnail >= 0) {
+            if (nav.pendingThumbnail >= first && nav.pendingThumbnail < end) return;
+            cancelPreview(s);
+        }
+        if (s.pending >= 0 || gesture != Gesture::None || penContact.active()) return;
+        end = std::min(end, first + ReaderNavigation::thumbnailLimit);
+        for (int i = first; i < end; ++i) {
+            if (s.thumbnails.contains(i)) continue;
+            nav.pendingThumbnail = i;
+            nav.thumbnailTicket = nextRenderTicket++;
+            engine->thumbnail(s.id, i, nav.thumbnailTicket);
+            return;
+        }
+    }
+    void editBookmark(int remove = -1) {
+        auto &s = *doc();
+        auto &nav = s.reader;
+        if (remove >= 0)
+            nav.marks.erase(nav.marks.begin() + remove);
+        else {
+            if (nav.marks.size() >= maxBookmarks) {
+                showToast(L"书签数量已达上限", true);
+                return;
+            }
+            Bookmark mark{s.page, (s.scroll - topOf(s.page)) / s.scale, s.horizontal / s.scale, s.rotation};
+            auto same = [&](Bookmark m) { return m.page == mark.page && m.rotation == mark.rotation && std::abs(m.offset - mark.offset) < 1 &&
+                                                 std::abs(m.horizontal - mark.horizontal) < 1; };
+            auto it = std::find_if(nav.marks.begin(), nav.marks.end(), same);
+            if (it == nav.marks.end())
+                it = nav.marks.insert(nav.marks.begin(), mark);
+            else
+                showToast(L"此位置已有书签");
+            nav.offset() = (it - nav.marks.begin()) * nav.rowHeight();
+        }
+        if (storage) storage->writeBookmarks(s.path, nav.marks);
+        else if (!smoke) showToast(L"数据目录不可用，书签仅本次有效", true);
+        invalidate();
+    }
+    double chapterIndent(int depth) const {
+        return 10 + std::min(depth * 14., sidebarWidth() - 122);
+    }
+    void sidebarClick(double x, double y) {
+        auto &s = *doc();
+        auto &nav = s.reader;
+        int button = readerHit(x, y);
+        if (button >= 0 && button <= 4) {
+            cancelPreview(s);
+            if (!button) nav.open = !nav.open;
+            else nav.tab = ReaderTab(button - 1);
+            if (nav.limited && nav.open && nav.tab == ReaderTab::Outline)
+                showToast(L"目录过大或有循环，已显示部分章节", true);
+            nav.followedPage = -1;
+            sidebarHover = -1;
+            layout();
+            return;
+        }
+        if (button == 5) {
+            editBookmark();
+            return;
+        }
+        if (y < listTop() || y >= height() - 8) return;
+        auto [first, end] = visibleRows();
+        int row = int((y - listTop() + nav.offset()) / nav.rowHeight());
+        if (row < first || row >= end) return;
+        if (nav.tab == ReaderTab::Thumbnails)
+            jump({row});
+        else if (nav.tab == ReaderTab::Bookmarks) {
+            auto m = nav.marks[row];
+            if (x >= sidebarWidth() - 38) editBookmark(row);
+            else jump({m.page, m.horizontal, m.offset}, true, m.rotation);
+        } else if (nav.tab == ReaderTab::Notes) {
+            auto note = nav.notes[row];
+            if (note.page < 0 || note.page >= int(s.pages.size())) return;
+            Bounds box;
+            selected.reset();
+            if (note.stroke >= 0) {
+                const auto &stroke = s.history.current()[note.stroke];
+                selected = stroke.id;
+                s.hidden = false;
+                box = bounds(stroke);
+            } else box = nav.external[note.foreign].box;
+            jump({note.page, (box.l + box.r) / 2, (box.t + box.b) / 2}, false, 0, true);
+        } else {
+            int index = nav.visible[row];
+            auto &chapter = nav.chapters[index];
+            if (nav.hasChildren(index) && (x < chapterIndent(chapter.depth) + 24 || chapter.target.page < 0)) {
+                chapter.expanded = !chapter.expanded;
+                nav.rebuild();
+                invalidate();
+            } else if (chapter.target.page >= 0)
+                jump(chapter.target);
+            else
+                showToast(L"此章节没有可用的文档内目标");
+        }
+    }
+    // Rotate around the canonical page origin and translate into the displayed
+    // bounding box. This is also used for uncommitted ink and thumbnails.
+    static D2D1::Matrix3x2F pageTransform(int rotation, D2D1_RECT_F area) {
+        switch (rotation) {
+        case 1: return {0, 1, -1, 0, area.right + area.top, area.top - area.left};
+        case 2: return {-1, 0, 0, -1, area.left + area.right, area.top + area.bottom};
+        case 3: return {0, -1, 1, 0, area.left - area.top, area.bottom + area.left};
+        default: return D2D1::Matrix3x2F::Identity();
+        }
+    }
+    static D2D1_RECT_F baseArea(int rotation, D2D1_RECT_F area) {
+        if (!(rotation % 2)) return area;
+        return {area.left, area.top, area.left + area.bottom - area.top, area.top + area.right - area.left};
+    }
+    void paintThumbnail(int i, float y, float w) {
+        auto &s = *doc();
+        auto size = s.shown(i);
+        double scale = std::min((w - 48.) / std::max(1., size.w), 142. / std::max(1., size.h));
+        float dx = float(size.w * scale / 2), dy = float(size.h * scale / 2);
+        D2D1_RECT_F area{w / 2 - dx, y + 78 - dy, w / 2 + dx, y + 78 + dy};
+        rect(area, {255, 255, 255});
+        if (auto it = s.thumbnails.find(i); it != s.thumbnails.end()) {
+            auto &c = it->second;
+            if (!c.gpu && !c.cpu.pixels.empty()) {
+                auto props = D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE));
+                target->CreateBitmap(D2D1::SizeU(c.cpu.width, c.cpu.height), c.cpu.pixels.data(),
+                                     c.cpu.width * 4, props, &c.gpu);
+            }
+            if (c.gpu) {
+                target->SetTransform(pageTransform(s.rotation, area));
+                target->DrawBitmap(c.gpu.Get(), baseArea(s.rotation, area));
+                target->SetTransform(D2D1::Matrix3x2F::Identity());
+            }
+            else centeredText(L"预览不可用", area, Theme::muted, false, true);
+        }
+        color(i == s.page ? Theme::accent : Color{216, 222, 232});
+        target->DrawRectangle(area, brush.Get(), i == s.page ? 2.f : 1.f);
+        centeredText(std::to_wstring(i + 1), {8, y + 152, w - 8, y + 178},
+                     i == s.page ? Theme::accent : Theme::text, false, true);
+    }
+    void paintSidebar() {
+        const float w = float(sidebarWidth());
+        if (!w) return;
+        auto &s = *doc();
+        auto &nav = s.reader;
+        float y = float(header()), bottom = float(height());
+        rect({0, y, w, bottom}, Theme::surface);
+        rect({w - 1, y, w, bottom}, {221, 226, 235});
+        for (int i = 1; i <= 4; ++i) paintReaderButton(i);
+        rect({12, y + 49, w - 12, y + 50}, {228, 232, 240});
+        if (nav.tab == ReaderTab::Bookmarks) {
+            auto box = readerButton(5);
+            rect(box, tintSurface(Theme::accent, hoverControl == 65 ? .18 : .09), 9);
+            readerGlyph(target.Get(), brush.Get(), roundStyle.Get(), ReaderGlyph::Add,
+                        {w / 2 - 63, box.top, w / 2 - 43, box.bottom}, Theme::accent);
+            centeredText(L"添加当前位置", {34, box.top, w - 12, box.bottom}, Theme::accent, false, true);
+        }
+        float top = float(listTop());
+        auto [first, end] = visibleRows();
+        if (end == 0)
+            centeredText(nav.tab == ReaderTab::Outline ? L"此 PDF 没有内嵌目录" :
+                         nav.tab == ReaderTab::Notes ? L"暂无批注" : L"暂无个人书签",
+                         {8, top + 20, w - 8, top + 58}, Theme::muted, false, true);
+        target->PushAxisAlignedClip({0, top, w, bottom - 8}, D2D1_ANTIALIAS_MODE_ALIASED);
+        for (int row = first; row < end; ++row) {
+            y = top + float(row * nav.rowHeight() - nav.offset());
+            int page = row;
+            if (nav.tab == ReaderTab::Outline) page = nav.chapters[nav.visible[row]].target.page;
+            if (nav.tab == ReaderTab::Bookmarks) page = nav.marks[row].page;
+            if (nav.tab == ReaderTab::Notes) page = nav.notes[row].page;
+            const auto tone = page == s.page ? Theme::accent : Theme::text;
+            if (page == s.page || row == sidebarHover)
+                rect({8, y + 1, w - 8, y + float(nav.rowHeight()) - 1},
+                     page == s.page ? tintSurface(Theme::accent, .11) : Theme::inset, 9);
+            if (nav.tab == ReaderTab::Thumbnails) {
+                paintThumbnail(row, y, w);
+                continue;
+            }
+            auto number = std::to_wstring(page + 1);
+            if (nav.tab == ReaderTab::Notes) {
+                auto note = nav.notes[row];
+                Color dot = Theme::muted;
+                std::wstring label;
+                if (note.stroke >= 0) {
+                    const auto &stroke = s.history.current()[note.stroke];
+                    static constexpr const wchar_t *labels[]{L"手写", L"荧光笔", L"矩形", L"椭圆", L"直线", L"箭头",
+                                                             L"文字高亮", L"下划线"};
+                    label = labels[int(stroke.kind)];
+                    dot = stroke.color;
+                    dot.a = 255;
+                } else label = L"PDF · " + nav.external[note.foreign].label;
+                rect({17, y + 14, 26, y + 23}, dot, 4);
+                text(label, {34, y + 9, w - 56, y + 30}, tone);
+                centeredText(number, {w - 52, y, w - 10, y + 38}, Theme::muted, false, true);
+            } else if (nav.tab == ReaderTab::Bookmarks) {
+                auto m = nav.marks[row];
+                int percent = int(std::clamp(m.offset / std::max(1., turnedSize(s.pages[page], m.rotation).h), 0., 1.) * 100);
+                text(L"第 " + number + L" 页  ·  " + std::to_wstring(percent) + L"%",
+                     {20, y + 9, w - 40, y + 30}, tone);
+                readerGlyph(target.Get(), brush.Get(), roundStyle.Get(), ReaderGlyph::Remove,
+                            {w - 38, y, w - 8, y + 38}, Theme::muted);
+            } else {
+                int index = nav.visible[row];
+                const auto &c = nav.chapters[index];
+                float x = float(chapterIndent(c.depth));
+                if (nav.hasChildren(index))
+                    readerGlyph(target.Get(), brush.Get(), roundStyle.Get(),
+                                c.expanded ? ReaderGlyph::Expanded : ReaderGlyph::Collapsed,
+                                {x, y, x + 24, y + 38}, tone);
+                text(c.title, {x + 25, y + 9, w - 51, y + 29}, tone);
+                if (page >= 0) centeredText(number, {w - 50, y, w - 10, y + 38}, Theme::muted, false, true);
+            }
+        }
+        const double extent = nav.count(int(s.pages.size())) * nav.rowHeight();
+        double view = bottom - 8 - top;
+        if (extent > view && view > 0) {
+            float thumb = float(std::max(16., view * view / extent));
+            y = top + float(nav.offset() * (view - thumb) / (extent - view));
+            rect({w - 6, y, w - 3, y + thumb}, {178, 190, 211}, 1.5f);
+        }
+        target->PopAxisAlignedClip();
+    }
     void updateTooltips() {
         if (!tooltips)
             return;
+        readerTips();
         const wchar_t *labels[] = {L"指针选择 · 移动 / 删除笔记",
                                    L"笔 1 · 再次点击设置",
                                    L"笔 2 · 再次点击设置",
@@ -1300,6 +1734,16 @@ struct App {
             else if (x > width() - 138)
                 next = 21 + std::min(2, int((x - width() + 138) / 46));
         }
+        if (int button = readerHit(x, y); button >= 0) next = 60 + button;
+        int row = -1;
+        if (sidebarWidth() && x < sidebarWidth() && y >= listTop())
+            row = int((y - listTop() + doc()->reader.offset()) / doc()->reader.rowHeight());
+        bool edge = x >= width() - 24 && x <= width() && y >= header() && y <= height() && rail().enabled();
+        if (edge != railHover || sidebarHover != row) {
+            railHover = edge;
+            sidebarHover = row;
+            invalidate();
+        }
         if (next != hoverControl) {
             hoverControl = next;
             invalidate();
@@ -1315,7 +1759,11 @@ struct App {
     void invalidate() {
         InvalidateRect(window, nullptr, FALSE);
     }
+    bool presentationPaused() const {
+        return minimized || IsIconic(window) || (!smoke && !IsWindowVisible(window));
+    }
     void presentInkIfDue(double now = inputTime()) {
+        if (presentationPaused()) return;
         // WM_PAINT has lower priority than pointer input. A long input queue must
         // not hide wet ink until the queue drains. Render at a bounded frame rate.
         if (now >= nextInkPresent && (smoke || GetUpdateRect(window, nullptr, FALSE))) {
@@ -1338,7 +1786,7 @@ struct App {
     void rememberView() {
         auto *s = doc();
         if (storage && s && !s->loading && !smoke)
-            storage->writeView(s->path, {s->page, s->scale, s->scroll, s->horizontal, s->fit, s->hidden});
+            storage->writeView(s->path, {s->page, s->scale, s->scroll, s->horizontal, s->fit, s->hidden, s->rotation, s->spread, s->whole});
     }
     std::string settingsText() const {
         std::ostringstream out;
@@ -1423,6 +1871,7 @@ struct App {
                           brush.Get(), D2D1_DRAW_TEXT_OPTIONS_CLIP);
     }
     void releaseGraphics() {
+        RuntimeStage stage(RuntimeThread::Ui, "d2d.releaseGraphics");
         liveBrush.Reset();
         liveTarget.Reset();
         liveValid = inkValid = false;
@@ -1435,13 +1884,16 @@ struct App {
         brush.Reset();
         shapes.clear();
         inkTiles.clear();
-        for (auto &s : sessions)
+        for (auto &s : sessions) {
+            s.thumbnails.clear();
             for (auto &[i, c] : s.cache) {
                 (void)i;
                 c.gpu.Reset();
             }
+        }
     }
     bool graphics() {
+        RuntimeStage stage(RuntimeThread::Ui, "d2d.CreateHwndRenderTarget");
         if (target)
             return true;
         RECT r{};
@@ -1579,7 +2031,10 @@ struct App {
         const auto a = s.points.front(), z = s.points.back();
         const auto box = D2D1::RectF(float(std::min(a.x, z.x)), float(std::min(a.y, z.y)),
                                      float(std::max(a.x, z.x)), float(std::max(a.y, z.y)));
-        if (s.kind == Kind::Rectangle)
+        if (s.kind == Kind::Highlight || s.kind == Kind::Underline) {
+            auto fill = markupFill(s);
+            rt->FillRectangle(D2D1::RectF(float(fill.l), float(fill.t), float(fill.r), float(fill.b)), b);
+        } else if (s.kind == Kind::Rectangle)
             rt->DrawRectangle(box, b, float(s.width), roundStyle.Get());
         else if (s.kind == Kind::Ellipse)
             rt->DrawEllipse(
@@ -1615,38 +2070,65 @@ struct App {
                 paperRight()};
     }
     double topOf(int index) const {
-        auto *self = const_cast<App *>(this);
-        auto *s = self->doc();
-        double y = 20;
-        if (s)
-            for (int i = 0; i < index && i < int(s->pages.size()); ++i)
-                y += s->pages[i].h * s->scale + 18;
-        return y;
+        auto *s = doc();
+        if (!s) return 20;
+        int columns = s->columns(), count = int(s->pages.size());
+        int rows = (count + columns - 1) / columns;
+        if (s->pageOffsets.size() != size_t(rows + 1)) {
+            s->pageOffsets.assign(1, 0.);
+            for (int i = 0; i < count; i += columns)
+                s->pageOffsets.push_back(s->pageOffsets.back() + s->rowSize(i).h);
+        }
+        int row = index >= count ? rows : std::max(0, index) / columns;
+        return 20 + s->pageOffsets[row] * s->scale + row * 18.;
     }
     double pageLeft(int index) const {
-        auto *self = const_cast<App *>(this);
-        auto *s = self->doc();
-        if (!s)
-            return 32;
-        double available = width() - 148;
-        return paperLeft() + std::max(0.0, (available - s->pages[index].w * s->scale) / 2) - s->horizontal;
+        auto *s = doc();
+        if (!s) return 32;
+        double available = paperRight() - paperLeft();
+        double second = s->spread && index % 2 ? s->shown(index - 1).w * s->scale + 14 : 0;
+        return paperLeft() + std::max(0., (available - s->rowWidth(index)) / 2) + second - s->horizontal;
+    }
+    void fitScale(Session &s) {
+        if (s.pages.empty()) return;
+        const auto row = s.rowSize(s.page);
+        double scale = (paperRight() - paperLeft() - s.gap(s.page)) / std::max(1., row.w);
+        if (s.whole) scale = std::min(scale, (bodyHeight() - 40) / std::max(1., row.h));
+        scale = std::clamp(scale, .1, 4.);
+        if (std::abs(scale - s.scale) < .00001) return;
+        const double offset = (s.scroll + 20 - topOf(s.page)) / s.scale;
+        s.scale = scale;
+        s.scroll = topOf(s.page) - 20 + offset * scale;
+        s.horizontal = 0;
+        engine->cancelRender(s.id);
+        s.pending = -1;
+        s.pendingTicket = 0;
     }
     double totalHeight() const {
-        auto *s = const_cast<App *>(this)->doc();
+        auto *s = doc();
         return s ? topOf(int(s->pages.size())) : 0;
     }
     void clampScroll() {
         double widest = 0;
         if (auto *s = doc()) {
             s->scroll = std::clamp(s->scroll, 0.0, std::max(0.0, totalHeight() - bodyHeight() + 20));
-            for (auto size : s->pages)
-                widest = std::max(widest, size.w * s->scale);
-            s->horizontal = std::clamp(s->horizontal, 0.0, std::max(0.0, widest - (width() - 148)));
+            if (railDocument != s->id) {
+                railDocument = s->id;
+                railUntil = 0;
+                railHover = false;
+            } else if (s->scroll != lastScroll) {
+                s->reader.linkTicket = 0;
+                railUntil = inputTime() + .95;
+            }
+            lastScroll = s->scroll;
+            for (int i = 0; i < int(s->pages.size()); i += s->columns())
+                widest = std::max(widest, s->rowWidth(i));
+            s->horizontal = std::clamp(s->horizontal, 0.0, std::max(0.0, widest - (width() - sidebarWidth() - 148)));
         }
         // Wacom's default PanLeft/Right mapping uses a native scrollbar, not a
         // horizontal wheel. Publish a real range/position for driver discovery.
         // The custom full-client frame has no nonclient scrollbar to paint.
-        const double viewport = std::max(1.0, width() - 148);
+        const double viewport = std::max(1.0, width() - sidebarWidth() - 148);
         SCROLLINFO info{sizeof(info), SIF_RANGE | SIF_PAGE | SIF_POS | SIF_DISABLENOSCROLL};
         info.nPage = UINT(std::clamp(std::round(viewport * dpi()), 1.0, 1e9));
         info.nMax = int(std::clamp(std::ceil(std::max(widest, viewport) * dpi()), 1.0, 1e9)) - 1;
@@ -1657,6 +2139,18 @@ struct App {
             SetScrollInfo(window, SB_HORZ, &info, FALSE);
         }
     }
+    // Find the first page whose bottom reaches y. A jump to the last page
+    // should not do window geometry queries for all preceding pages.
+    int firstPageAt(double y) const {
+        auto *s = doc();
+        int lo = 0, hi = int(s->pages.size());
+        while (lo < hi) {
+            int mid = lo + (hi - lo) / 2;
+            if (topOf(mid) + s->rowSize(mid).h * s->scale < y) lo = mid + 1;
+            else hi = mid;
+        }
+        return lo;
+    }
     int pageAt(double x, double y, bool requireInside = true) {
         auto *s = doc();
         if (!s || s->loading)
@@ -1664,17 +2158,26 @@ struct App {
         if (requireInside && (x < paperLeft() || x > paperRight()))
             return -1;
         double py = y - header() + s->scroll;
-        for (int i = 0; i < int(s->pages.size()); ++i) {
-            double top = topOf(i), left = pageLeft(i);
-            if (py >= top && py <= top + s->pages[i].h * s->scale &&
-                (!requireInside || (x >= left && x <= left + s->pages[i].w * s->scale)))
-                return i;
+        int i = firstPageAt(py);
+        if (i >= int(s->pages.size()) || py < topOf(i)) return -1;
+        if (!requireInside) {
+            if (s->spread && i + 1 < int(s->pages.size())) {
+                if (s->page == i + 1 && pageLeft(i + 1) < paperRight()) return i + 1;
+                if (pageLeft(i + 1) <= paperLeft() + 14) return i + 1;
+            }
+            return i;
+        }
+        for (int j = i; j < i + s->columns() && j < int(s->pages.size()); ++j) {
+            double left = pageLeft(j);
+            if (x >= left && x <= left + s->shown(j).w * s->scale &&
+                py <= topOf(j) + s->shown(j).h * s->scale) return j;
         }
         return -1;
     }
     Point pagePoint(double x, double y, int page, double w = 1.5) {
         auto *s = doc();
-        return {(x - pageLeft(page)) / s->scale, (y - header() + s->scroll - topOf(page)) / s->scale, w};
+        return originalPoint({(x - pageLeft(page)) / s->scale,
+                              (y - header() + s->scroll - topOf(page)) / s->scale, w}, s->pages[page], s->rotation);
     }
     void updateFields() {
         auto *s = doc();
@@ -1693,7 +2196,8 @@ struct App {
         update(zoomEdit, enabled ? std::to_wstring(int(std::round(s->scale * 100))) + L"%" : L"—");
     }
     void layout() {
-        if (!window || (windowMoving && !windowResizing))
+        RuntimeStage stage(RuntimeThread::Ui, "ui.layout");
+        if (!window || presentationPaused() || (windowMoving && !windowResizing))
             return;
         stopInertia();
         if (gesture != Gesture::None)
@@ -1712,16 +2216,7 @@ struct App {
         }
         if (auto *s = doc(); s && !s->loading && s->fit && !fitGuard) {
             fitGuard = true;
-            double best = s->pages.empty() ? 595 : s->pages[s->page].w;
-            const double scale = std::clamp((width() - 148) / best, .1, 4.0);
-            if (std::abs(scale - s->scale) > .001) {
-                s->scroll *= scale / s->scale;
-                s->scale = scale;
-                s->horizontal = 0;
-                engine->cancelRender(s->id);
-                s->pending = -1;
-                s->pendingTicket = 0;
-            }
+            fitScale(*s);
             fitGuard = false;
         }
         auto factor = dpi();
@@ -1735,11 +2230,12 @@ struct App {
         const auto input = searchField();
         const auto countBox = searchCountBox();
         TEXTMETRICW metrics{};
-        auto dc = GetDC(window);
+        HDC dc{};
+        { RuntimeStage getDC(RuntimeThread::Ui, "gdi.layout.GetDC"); dc = GetDC(window); }
         auto previousFont = SelectObject(dc, font);
         GetTextMetricsW(dc, &metrics);
         SelectObject(dc, previousFont);
-        ReleaseDC(window, dc);
+        { RuntimeStage releaseDC(RuntimeThread::Ui, "gdi.layout.ReleaseDC"); ReleaseDC(window, dc); }
         const double fieldHeight = (metrics.tmHeight + 2.0) / factor;
         MoveWindow(searchEdit, int((input.left + 4) * factor),
                    int(((input.top + input.bottom - fieldHeight) / 2) * factor),
@@ -1752,7 +2248,7 @@ struct App {
         requestPage();
     }
     D2D1_RECT_F searchBox() const {
-        return D2D1::RectF(float(width() - 382), float(header() + 8), float(width() - 16), float(header() + 78));
+        return D2D1::RectF(float(width() - 390), float(header() + 8), float(width() - 24), float(header() + 78));
     }
     D2D1_RECT_F searchField() const {
         const auto r = searchBox();
@@ -1840,11 +2336,14 @@ struct App {
         s->searchIndex = s->searchIndex < 0 ? (direction < 0 ? int(s->matches.size()) - 1 : 0)
             : (s->searchIndex + direction + int(s->matches.size())) % int(s->matches.size());
         const auto &m = s->matches[s->searchIndex];
+        recordJump();
         s->page = m.page;
-        s->scroll = topOf(m.page) + m.boxes.front().t * s->scale - bodyHeight() * .3;
+        if (s->fit) fitScale(*s);
+        auto box = turnedBox(m.boxes.front(), s->pages[m.page], s->rotation);
+        s->scroll = topOf(m.page) + box.t * s->scale - bodyHeight() * .3;
         // Bring a match into view even at a horizontally scrolled large zoom.
         s->horizontal = 0;
-        double x = pageLeft(m.page) + m.boxes.front().l * s->scale;
+        double x = pageLeft(m.page) + box.l * s->scale;
         if (x > paperRight() - 40)
             s->horizontal = x - paperLeft() - 40;
         clampScroll();
@@ -1853,18 +2352,27 @@ struct App {
     }
     void requestText() {
         auto *s = doc();
-        if (smoke || (windowMoving && !windowResizing) || !s || s->loading || s->pendingText >= 0 ||
-            gesture != Gesture::None || penContact.active())
+        if (smoke || presentationPaused() || (windowMoving && !windowResizing) || !s || s->loading || s->pendingText >= 0 ||
+            (gesture != Gesture::None && gesture != Gesture::Text) || penContact.active())
             return;
         int page = -1;
         bool search = false;
+        // Protect all pages of the active selection while the rest of the cache stays bounded.
+        if (s->selectionPage >= 0 && s->selectionEnd >= 0) {
+            for (int p = std::min(s->selectionPage, s->selectionEnd);
+                 p <= std::max(s->selectionPage, s->selectionEnd); ++p) {
+                if (!s->textCache.contains(p) && !s->textErrors.contains(p)) {
+                    page = p;
+                    break;
+                }
+            }
+        }
         // Visible text has priority over advancing the whole-document search.
-        if (tool == 0) {
+        if (page < 0 && tool == 0) {
             std::vector<int> visible;
-            for (int i = 0; i < int(s->pages.size()); ++i) {
-                double y = header() + topOf(i) - s->scroll;
-                if (y + s->pages[i].h * s->scale >= header() && y <= height())
-                    visible.push_back(i);
+            for (int i = firstPageAt(s->scroll); i < int(s->pages.size()); ++i) {
+                if (topOf(i) > s->scroll + bodyHeight()) break;
+                visible.push_back(i);
             }
             std::stable_sort(visible.begin(), visible.end(), [&](int a, int b) {
                 return std::abs(a - s->page) < std::abs(b - s->page);
@@ -1878,7 +2386,7 @@ struct App {
                     break;
                 }
         }
-        if (page < 0 && searchVisible && !s->query.empty() && !s->searchLimited &&
+        if (page < 0 && gesture == Gesture::None && searchVisible && !s->query.empty() && !s->searchLimited &&
             s->searchPage < int(s->pages.size())) {
             page = s->searchPage;
             search = true;
@@ -1933,16 +2441,72 @@ struct App {
             SetFocus(searchEdit);
         return true;
     }
+    std::pair<int,int> selectionRange(const Session &s, int page) const {
+        const bool reverse = s.selectionPage > s.selectionEnd ||
+                             (s.selectionPage == s.selectionEnd && s.selectionFirst > s.selectionLast);
+        const int first = reverse ? s.selectionEnd : s.selectionPage, last = reverse ? s.selectionPage : s.selectionEnd;
+        int a = page == first ? (reverse ? s.selectionLast : s.selectionFirst) : 0;
+        int z = page == last ? (reverse ? s.selectionFirst : s.selectionLast) :
+                               int(s.textCache.at(page)->characters.size()) - 1;
+        return {std::max(0, a), z};
+    }
+    bool selectionReady(const Session &s, bool copying) {
+        if (s.selectionPage < 0 || s.selectionEnd < 0) return false;
+        for (int page = std::min(s.selectionPage, s.selectionEnd); page <= std::max(s.selectionPage, s.selectionEnd); ++page) {
+            if (!s.textCache.contains(page)) {
+                showToast(s.textErrors.contains(page) ? L"选区包含无法读取的文字页" : L"正在读取选区，请稍后重试", true);
+                requestText();
+                return false;
+            }
+            if (copying && !s.textCache.at(page)->copyAllowed) {
+                showToast(L"此 PDF 的权限不允许复制文字", true);
+                return false;
+            }
+        }
+        return true;
+    }
+    std::wstring selectionValue(const Session &s) {
+        if (!selectionReady(s, true)) return {};
+        std::wstring value;
+        for (int page = std::min(s.selectionPage, s.selectionEnd); page <= std::max(s.selectionPage, s.selectionEnd); ++page) {
+            auto [a, z] = selectionRange(s, page);
+            if (z < a) continue;
+            auto part = selectedText(*s.textCache.at(page), a, z);
+            if (part.empty()) continue;
+            if (!value.empty() && value.back() != L'\n') value += L"\r\n";
+            value += part;
+        }
+        return value;
+    }
+    void markupSelection(Kind kind) {
+        auto *s = doc();
+        if (!s || s->loading || !selectionReady(*s, false)) return;
+        auto strokes = s->history.current();
+        bool high = kind == Kind::Highlight;
+        Color tone = high ? colors[4] : colors[1];
+        for (int page = std::min(s->selectionPage, s->selectionEnd); page <= std::max(s->selectionPage, s->selectionEnd); ++page) {
+            auto [a, z] = selectionRange(*s, page);
+            if (z < a) continue;
+            for (auto b : textBoxes(*s->textCache.at(page), a, z)) {
+                if (strokes.size() >= 100000) {
+                    showToast(L"批注数量过多，请缩小选区", true);
+                    return;
+                }
+                strokes.push_back(textMarkup(++nextStroke, *s->textCache.at(page), b, kind, tone));
+            }
+        }
+        if (strokes.size() == s->history.current().size()) return;
+        s->history.commit(std::move(strokes));
+        s->selectionPage = -1;
+        s->hidden = false;
+        selected.reset();
+        recoverLater(*s);
+        invalidate();
+    }
     void copyText() {
         auto *s = doc();
-        if (!s || s->selectionPage < 0 || !s->textCache.contains(s->selectionPage))
-            return;
-        const auto &page = *s->textCache.at(s->selectionPage);
-        if (!page.copyAllowed) {
-            showToast(L"此 PDF 的权限不允许复制文字", true);
-            return;
-        }
-        auto value = selectedText(page, s->selectionFirst, s->selectionLast);
+        if (!s) return;
+        auto value = selectionValue(*s);
         if (value.empty())
             return;
         HGLOBAL memory = GlobalAlloc(GMEM_MOVEABLE, (value.size() + 1) * sizeof(wchar_t));
@@ -1964,18 +2528,31 @@ struct App {
     }
     void requestPage() {
         RuntimeStage stage(RuntimeThread::Ui, "ui.page-request");
-        if (smoke || (windowMoving && !windowResizing))
+        if (smoke || presentationPaused() || (windowMoving && !windowResizing))
             return;
         auto *s = doc();
         if (!s || s->loading)
             return;
         requestText();
         int nearest = pageAt(width() / 2, header() + bodyHeight() / 2, false);
+        // A short spread can fit above the viewport center. Keep the requested
+        // page active as long as its entire row remains visible.
+        if (s->page >= 0 && s->page < int(s->pages.size())) {
+            double top = topOf(s->page) - s->scroll;
+            if (top >= -.5 && top + s->rowSize(s->page).h * s->scale <= bodyHeight() + .5 &&
+                pageLeft(s->page) < paperRight() && pageLeft(s->page) + s->shown(s->page).w * s->scale > paperLeft())
+                nearest = s->page;
+        }
         if (nearest >= 0)
             s->page = nearest;
+        else if (!s->pages.empty()) {
+            // A very fast drag can put the viewport center in a gap.
+            double center = s->scroll + bodyHeight() / 2;
+            s->page = s->rowStart(std::min(firstPageAt(center - 9), int(s->pages.size()) - 1));
+        }
         const auto visible = [&](int page) {
             double y = header() + topOf(page) - s->scroll;
-            return y + s->pages[page].h * s->scale >= header() && y <= height();
+            return y + s->shown(page).h * s->scale >= header() && y <= height();
         };
         if (s->pending >= 0) {
             if (visible(s->pending)) {
@@ -1986,13 +2563,13 @@ struct App {
             s->pending = -1;
             s->pendingTicket = 0;
         }
-        for (int i = 0; i < int(s->pages.size()); ++i) {
-            double y = header() + topOf(i) - s->scroll;
-            if (y + s->pages[i].h * s->scale < header() || y > height())
-                continue;
+        for (int i = firstPageAt(s->scroll); i < int(s->pages.size()); ++i) {
+            if (topOf(i) > s->scroll + bodyHeight()) break;
+            if (!visible(i)) continue;
             auto found = s->cache.find(i);
             const double renderScale = std::clamp(s->scale * dpi(), .1, 4.0);
             if (found == s->cache.end() || std::abs(found->second.cpu.scale - renderScale) > .005) {
+                cancelPreview(*s);
                 s->pending = i;
                 s->pendingTicket = nextRenderTicket++;
                 engine->render(s->id, i, renderScale, false, s->pendingTicket);
@@ -2000,6 +2577,7 @@ struct App {
             }
         }
         updateFields();
+        requestThumbnail();
     }
     void evict() {
         size_t bytes = 0;
@@ -2013,7 +2591,8 @@ struct App {
             if (bytes <= limit)
                 break;
             for (auto i = s.cache.begin(); i != s.cache.end() && bytes > limit;) {
-                if (s.id != doc()->id || std::abs(i->first - s.page) > 2) {
+                if (s.id != doc()->id || (std::abs(i->first - s.page) > 2 &&
+                    (topOf(i->first) > s.scroll + bodyHeight() || topOf(i->first) + s.shown(i->first).h * s.scale < s.scroll))) {
                     bytes -= i->second.cpu.pixels.size() * 2;
                     i = s.cache.erase(i);
                 } else
@@ -2044,14 +2623,16 @@ struct App {
                                                 D2D1::Matrix3x2F::Identity(), stroke.color.a / 255.f),
                           layer.Get());
         }
-        rt->SetTransform(D2D1::Matrix3x2F(float(scale), 0, 0, float(scale), float(left), float(top)));
+        D2D1::Matrix3x2F previous;
+        rt->GetTransform(&previous);
+        rt->SetTransform(D2D1::Matrix3x2F(float(scale), 0, 0, float(scale), float(left), float(top)) * previous);
         const auto c = stroke.color;
         b->SetColor(D2D1::ColorF(c.r / 255.f, c.g / 255.f, c.b / 255.f, translucent ? 1.f : c.a / 255.f));
         if (stroke.kind == Kind::Ink || stroke.kind == Kind::Marker)
             inkPath(rt, b, stroke, clip);
         else
             strokeShape(rt, b, stroke);
-        rt->SetTransform(D2D1::Matrix3x2F::Identity());
+        rt->SetTransform(previous);
         if (translucent)
             rt->PopLayer();
     }
@@ -2067,6 +2648,19 @@ struct App {
         const int page = s.page;
         const double left = pageLeft(page), top = header() + topOf(page) - session->scroll,
                      scale = session->scale;
+        if (session->rotation) {
+            auto size = session->shown(page);
+            D2D1_RECT_F area{float(left), float(top), float(left + size.w * scale), float(top + size.h * scale)};
+            target->PushAxisAlignedClip({float(paperLeft()), float(header()), float(paperRight()), float(height())},
+                                        D2D1_ANTIALIAS_MODE_ALIASED);
+            target->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_ALIASED);
+            target->SetTransform(pageTransform(session->rotation, area));
+            drawStroke(s, left, top, scale, false);
+            target->SetTransform(D2D1::Matrix3x2F::Identity());
+            target->PopAxisAlignedClip();
+            target->PopAxisAlignedClip();
+            return;
+        }
         if (!inkTarget) {
             drawStroke(s, left, top, scale, false);
             return;
@@ -2153,17 +2747,25 @@ struct App {
     }
     void paint() {
         RuntimeStage stage(RuntimeThread::Ui, "ui.paint");
+        if (presentationPaused()) {
+            ValidateRect(window, nullptr);
+            return;
+        }
         const double paintStart = inputTime();
         ++paints;
         geometryPointsBuilt = inkRebuilds = liveBoundsPointsVisited = 0;
         inkTiles.beginFrame();
         PAINTSTRUCT ps{};
-        BeginPaint(window, &ps);
+        { RuntimeStage begin(RuntimeThread::Ui, "gdi.BeginPaint"); BeginPaint(window, &ps); }
         if (!graphics()) {
+            RuntimeStage fallback(RuntimeThread::Ui, "gdi.graphics-failure-message");
+            const wchar_t message[] = L"图形资源暂时不可用。笔记仍保留在内存中，可按 Ctrl+S 保存 PDF，然后尝试调整窗口。";
+            SetBkMode(ps.hdc, TRANSPARENT);
+            DrawTextW(ps.hdc, message, -1, &ps.rcPaint, DT_LEFT | DT_WORDBREAK);
             EndPaint(window, &ps);
             return;
         }
-        target->BeginDraw();
+        { RuntimeStage begin(RuntimeThread::Ui, "d2d.hwnd.BeginDraw"); target->BeginDraw(); }
         target->SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         target->SetTransform(D2D1::Matrix3x2F::Identity());
         target->Clear(D2D1::ColorF(dark ? .13f : .945f, dark ? .14f : .95f, dark ? .16f : .96f));
@@ -2191,15 +2793,18 @@ struct App {
                 D2D1::RectF(float(paperLeft()), float(header()), float(paperRight()), float(height())),
                 D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
             const auto &strokes = gesture == Gesture::Erase ? erased : s->history.current();
-            for (int i = 0; i < int(s->pages.size()); ++i) {
+            for (int i = firstPageAt(s->scroll); i < int(s->pages.size()); ++i) {
                 double top = header() + topOf(i) - s->scroll, left = pageLeft(i),
-                       w = s->pages[i].w * s->scale, h = s->pages[i].h * s->scale;
-                if (top + h < header() || top > height())
-                    continue;
+                       w = s->shown(i).w * s->scale, h = s->shown(i).h * s->scale;
+                if (top > height()) break;
+                if (top + h < header()) continue;
                 rect(D2D1::RectF(float(left + 2), float(top + 3), float(left + w + 2), float(top + h + 3)),
                      {0, 0, 0, 18}, 1);
                 auto area = D2D1::RectF(float(left), float(top), float(left + w), float(top + h));
                 rect(area, {255, 255, 255, 255});
+                target->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                const auto matrix = pageTransform(s->rotation, area);
+                target->SetTransform(matrix);
                 auto found = s->cache.find(i);
                 if (found != s->cache.end()) {
                     auto &c = found->second;
@@ -2210,13 +2815,12 @@ struct App {
                                              c.cpu.width * 4, props, &c.gpu);
                     }
                     if (c.gpu)
-                        target->DrawBitmap(c.gpu.Get(), area);
+                        target->DrawBitmap(c.gpu.Get(), baseArea(s->rotation, area));
                 } else
                     text(
                         L"正在渲染…",
                         D2D1::RectF(float(left + 24), float(top + 24), float(left + w - 24), float(top + 55)),
                         {150, 155, 165, 255});
-                target->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
                 const auto highlight = [&](const std::vector<Bounds> &boxes, Color c) {
                     for (const auto &b : boxes)
                         rect(D2D1::RectF(float(left + b.l * s->scale), float(top + b.t * s->scale),
@@ -2227,13 +2831,16 @@ struct App {
                         if (s->matches[m].page == i)
                             highlight(s->matches[m].boxes, int(m) == s->searchIndex ? Color{255, 145, 25, 140}
                                                                                    : Color{255, 220, 30, 95});
-                if (s->selectionPage == i && s->textCache.contains(i))
-                    highlight(textBoxes(*s->textCache.at(i), s->selectionFirst, s->selectionLast),
-                              {45, 125, 235, 95});
-                if (repaintInk)
+                if (s->selects(i) && s->textCache.contains(i)) {
+                    auto [a, z] = selectionRange(*s, i);
+                    if (z >= a) highlight(textBoxes(*s->textCache.at(i), a, z), {45, 125, 235, 95});
+                }
+                if (repaintInk) {
                     inkTarget->PushAxisAlignedClip(area, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+                    inkTarget->SetTransform(matrix);
+                }
                 if (!s->hidden) {
-                    if (supersample && repaintInk)
+                    if (supersample && repaintInk && !s->rotation)
                         inkTiles.paint(inkTarget.Get(), s->id, i, key.revision, key.erasing, key.moving,
                                        strokes, left, top, s->scale, s->pages[i],
                                        D2D1::RectF(float(paperLeft()), float(header()), float(paperRight()),
@@ -2273,8 +2880,11 @@ struct App {
                             brush.Get(), 1);
                     }
                 }
-                if (repaintInk)
+                if (repaintInk) {
+                    inkTarget->SetTransform(D2D1::Matrix3x2F::Identity());
                     inkTarget->PopAxisAlignedClip();
+                }
+                target->SetTransform(D2D1::Matrix3x2F::Identity());
                 target->PopAxisAlignedClip();
                 if (dark)
                     rect(area, {15, 20, 27, 55});
@@ -2291,7 +2901,7 @@ struct App {
             HRESULT inkResult = S_OK;
             if (repaintInk) {
                 inkTarget->PopAxisAlignedClip();
-                inkResult = inkTarget->EndDraw();
+                { RuntimeStage end(RuntimeThread::Ui, "d2d.ink.EndDraw"); inkResult = inkTarget->EndDraw(); }
                 if (SUCCEEDED(inkResult)) {
                     inkKey = key;
                     inkValid = true;
@@ -2312,6 +2922,8 @@ struct App {
                 paintWorkingInk(key);
         }
         auto tb = toolbar();
+        paintSidebar();
+        paintRail();
         const int shadow = gesture == Gesture::Toolbar ? 24 : 12;
         for (int spread = 5; spread >= 1; --spread)
             rect(
@@ -2365,6 +2977,7 @@ struct App {
             for (float y : {15.f, 20.f, 25.f})
                 target->DrawLine(D2D1::Point2F(18, y), D2D1::Point2F(32, y), brush.Get(), 1.5f,
                                  roundStyle.Get());
+            if (s) paintReaderButton(0);
             rect(D2D1::RectF(float(fileLeft()), 5, float(fileEdge()), 35),
                  mergeSource ? Color{207, 225, 255, 255} :
                  hoverControl == 20 || (panel && panelKind == PanelKind::Files) ? Color{230, 235, 245, 255}
@@ -2409,10 +3022,12 @@ struct App {
         paintSearch();
         paintTransientUI();
         paintClosePrompt();
-        HRESULT hr = target->EndDraw();
+        HRESULT hr{};
+        { RuntimeStage end(RuntimeThread::Ui, "d2d.hwnd.EndDraw"); hr = target->EndDraw(); }
+        if (FAILED(hr)) runtimeEvent(RuntimeThread::Ui, "d2d.hwnd.EndDraw.failed", hr);
         if (hr == D2DERR_RECREATE_TARGET)
             releaseGraphics();
-        EndPaint(window, &ps);
+        { RuntimeStage end(RuntimeThread::Ui, "gdi.EndPaint"); EndPaint(window, &ps); }
         lastPaintMilliseconds = (inputTime() - paintStart) * 1000;
         nextInkPresent = inputTime() + std::clamp(lastPaintMilliseconds / 2000, .016, .05);
     }
@@ -2453,6 +3068,10 @@ struct App {
             }
         finishGesture();
         closeSearch();
+        if (auto *previous = doc()) {
+            cancelPreview(*previous);
+            previous->reader.linkTicket = 0;
+        }
         Session s;
         s.id = nextDocument++;
         s.path = full;
@@ -2473,6 +3092,8 @@ struct App {
         closePanel();
         closeSearch();
         if (auto *previous = doc(); previous && active != i) {
+            cancelPreview(*previous);
+            previous->reader.linkTicket = 0;
             engine->cancelRender(previous->id);
             previous->pending = -1;
             previous->pendingTicket = 0;
@@ -2484,13 +3105,50 @@ struct App {
         notice = L"";
         layout();
     }
+    void outputDocument(bool printing) {
+        auto *s = doc();
+        if (!s || s->loading || s->saving || s->closing || s->outputBusy) return;
+        finishGesture();
+        stopInertia();
+        uint64_t id = s->id;
+        if (printing) {
+            if (!s->printAllowed) {
+                showToast(L"此 PDF 不允许打印", true);
+                return;
+            }
+            auto request = requestPrint(window, s->path.filename().wstring(), int(s->pages.size()), s->page,
+                                        s->rotation, !s->hidden);
+            s = doc(); // Common dialogs dispatch messages, including document opens.
+            if (!request || !s || s->id != id) return;
+            s->outputBusy = true;
+            engine->print(id, s->history.current(), std::move(*request));
+            showToast(L"正在准备打印…");
+        } else {
+            auto out = dialog(true);
+            s = doc();
+            if (out.empty() || !s || s->id != id) return;
+            for (auto *owner : windows)
+                for (const auto &other : owner->sessions) {
+                    std::error_code ec;
+                    if (out == other.path || std::filesystem::equivalent(other.path, out, ec)) {
+                        showToast(L"请为无批注副本选择其他文件名", true);
+                        return;
+                    }
+                }
+            s->outputBusy = true;
+            engine->exportClean(id, out);
+            showToast(L"正在导出无批注副本…");
+        }
+    }
     void save(bool as = false) {
         auto *s = doc();
-        if (!s || s->loading || s->saving)
+        if (!s || s->loading || s->saving || s->outputBusy)
             return;
         finishGesture();
+        auto id = s->id;
         auto out = as ? dialog(true) : std::filesystem::path{};
-        if (as && out.empty())
+        s = doc();
+        if (!s || s->id != id || (as && out.empty()))
             return;
         if (as)
             for (auto *owner : windows)
@@ -2512,6 +3170,10 @@ struct App {
             return true;
         activate(index);
         auto *s = doc();
+        if (s->outputBusy) {
+            showToast(L"请等待打印或导出完成", true);
+            return false;
+        }
         if (s->saving) {
             notice = L"正在保存，完成后即可关闭。";
             invalidate();
@@ -2523,7 +3185,7 @@ struct App {
         }
         auto id = s->id;
         rememberView();
-        if (storage && !s->preserveRecovery)
+        if (storage && !s->loading && !s->preserveRecovery)
             storage->erase(s->path);
         engine->close(id);
         inkTiles.forget(id);
@@ -2638,6 +3300,203 @@ struct App {
     }
     void functionsMenu() {
         openPopup(PanelKind::Functions);
+    }
+    bool windowLifecycleCheck() {
+        std::ofstream report("window-lifecycle-results.txt");
+        bool ok = true;
+        const auto check = [&](const char *name, bool passed) {
+            report << name << ": " << passed << std::endl; ok = passed && ok;
+        };
+        Session s; s.id = nextDocument++; s.pages = {{595, 842}}; s.loading = false;
+        sessions.push_back(std::move(s)); active = 0;
+        // Preserve a partial stroke on interruption, then clear all temporary
+        // navigation/eraser/contact state without changing the selected tool.
+        for (UINT message : {WM_KILLFOCUS, WM_CAPTURECHANGED, WM_POINTERCAPTURECHANGED, WM_CANCELMODE, WM_ACTIVATEAPP}) {
+            tool = 1; spacePanHeld = penTemporaryEraser = middlePan = mouseContact = true;
+            gesture = Gesture::Draw; gesturePage = 0;
+            workingStroke = {nextStroke++, 0, Kind::Ink, {21, 101, 192, 255}, 2, {{150, 150, 2}, {240, 150, 2}}};
+            const auto before = doc()->history.current().size();
+            SendMessageW(window, message, 0, 0);
+            check("interruption-preserves-samples-and-releases-tools", doc()->history.current().size() == before + 1 &&
+                  gesture == Gesture::None && !mouseContact && !middlePan && !spacePanHeld && !penTemporaryEraser &&
+                  !driverPanActive && !penContact.active() && tool == 1);
+        }
+        paint();
+        const auto savedTarget = target.Get();
+        const auto count = paints;
+        SendMessageW(window, WM_SIZE, SIZE_MINIMIZED, 0);
+        invalidate(); paint(); presentInkIfDue();
+        check("minimized-keeps-target-without-zero-resize-or-present", target.Get() == savedTarget && paints == count && presentationPaused());
+        RECT client{}; GetClientRect(window, &client);
+        SendMessageW(window, WM_SIZE, SIZE_RESTORED, MAKELPARAM(client.right, client.bottom));
+        paint();
+        check("restored-paints-and-retains-history", !presentationPaused() && paints > count && doc()->history.current().size() == 5);
+        ShowWindow(window, SW_MAXIMIZE);
+        std::vector<MONITORINFO> monitors;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR h, HDC, LPRECT, LPARAM p) -> BOOL {
+            MONITORINFO m{sizeof(m)}; GetMonitorInfoW(h, &m);
+            reinterpret_cast<std::vector<MONITORINFO> *>(p)->push_back(m); return TRUE;
+        }, reinterpret_cast<LPARAM>(&monitors));
+        for (const auto &m : monitors) {
+            NCCALCSIZE_PARAMS params{};
+            params.rgrc[0] = m.rcWork;
+            // The HWND stays on its old screen; only the proposed rect moves.
+            SendMessageW(window, WM_NCCALCSIZE, TRUE, reinterpret_cast<LPARAM>(&params));
+            check("maximized-client-uses-proposed-monitor", EqualRect(&params.rgrc[0], &m.rcWork));
+        }
+        ShowWindow(window, SW_HIDE);
+        sessions.clear(); active = -1;
+        return ok;
+    }
+    bool displayLifecycleCheck(bool pdfMode) {
+        std::ofstream report("display-lifecycle-results.txt");
+        writeDisplayEnvironment(report);
+        std::vector<MONITORINFOEXW> monitors;
+        EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR h, HDC, LPRECT, LPARAM p) -> BOOL {
+            MONITORINFOEXW m{}; m.cbSize = sizeof(m);
+            if (GetMonitorInfoW(h, &m)) reinterpret_cast<std::vector<MONITORINFOEXW> *>(p)->push_back(m);
+            return TRUE;
+        }, reinterpret_cast<LPARAM>(&monitors));
+        const auto pump = [&] {
+            const auto until = GetTickCount64() + 150;
+            do {
+                MSG msg{};
+                while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+                    TranslateMessage(&msg); DispatchMessageW(&msg);
+                }
+                Sleep(5);
+            } while (GetTickCount64() < until);
+        };
+        const auto fixtureDirectory = std::filesystem::current_path() /
+            ("display-fixtures-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
+        if (pdfMode) {
+            // Test mode skipped all personal settings/recovery initialization.
+            // Only generated PDFs and this isolated storage instance are used.
+            storage = std::make_shared<Storage>(fixtureDirectory / "recovery");
+            smoke = false;
+        }
+        bool ok = monitors.size() >= 2;
+        const std::vector<Stroke> ink{{1, 0, Kind::Ink, {21, 101, 192, 255}, 2,
+                                      {{150, 150, 2}, {240, 150, 2}}}};
+        for (int content = 0; content < 3; ++content) {
+            for (const auto &s : sessions) engine->close(s.id);
+            sessions.clear(); active = 0;
+            for (int i = 0; i < 2; ++i) {
+                Session s;
+                s.id = nextDocument++; s.pages = {{595, 842}, {595, 842}};
+                s.loading = s.fit = false;
+                s.history.reset((content == 1 && i == 0) || (content == 2 && i == 1) ? ink : std::vector<Stroke>{});
+                if (pdfMode) {
+                    s.path = fixtureDirectory / ("fixture-" + std::to_string(content) + "-" + std::to_string(i) + ".pdf");
+                    const std::vector<std::string> objects{
+                        "<< /Type /Catalog /Pages 2 0 R >>", "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+                        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << >> /Contents 4 0 R >>",
+                        "<< /Length 0 >>\nstream\n\nendstream"};
+                    std::ostringstream pdf; pdf << "%PDF-1.7\n";
+                    std::vector<size_t> offsets{0};
+                    for (size_t n = 0; n < objects.size(); ++n) {
+                        offsets.push_back(size_t(pdf.tellp()));
+                        pdf << n + 1 << " 0 obj\n" << objects[n] << "\nendobj\n";
+                    }
+                    const auto xref = pdf.tellp();
+                    pdf << "xref\n0 5\n0000000000 65535 f \n";
+                    for (size_t n = 1; n < offsets.size(); ++n) pdf << std::setw(10) << std::setfill('0') << offsets[n] << " 00000 n \n";
+                    pdf << "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n" << xref << "\n%%EOF\n";
+                    std::ofstream file(s.path, std::ios::binary); file << pdf.str(); file.close();
+                    s.loading = true;
+                }
+                sessions.push_back(std::move(s));
+                if (pdfMode) engine->open(sessions.back().id, sessions.back().path);
+            }
+            if (pdfMode) {
+                for (int wait = 0; wait < 30 && sessions.size() == 2 && (sessions[0].loading || sessions[1].loading); ++wait) pump();
+                if (sessions.size() != 2 || sessions[0].loading || sessions[1].loading) {
+                    report << "FAIL fixture PDF open" << std::endl; return false;
+                }
+                for (int i = 0; i < 2; ++i) {
+                    sessions[i].history.reset({});
+                    if ((content == 1 && i == 0) || (content == 2 && i == 1)) sessions[i].history.commit(ink);
+                    sessions[i].fit = false;
+                    recoverLater(sessions[i]);
+                }
+                active = 0;
+            }
+            for (size_t m = 0; m < monitors.size(); ++m) for (int maximized = 0; maximized < 2; ++maximized) {
+                ShowWindow(window, SW_RESTORE);
+                const auto r = monitors[m].rcWork;
+                report << "BEGIN content=" << content << " monitor=" << m << " maximized=" << maximized << std::endl;
+                SetWindowPos(window, HWND_TOP, r.left + 60, r.top + 60, 1000, 700, SWP_NOACTIVATE);
+                if (maximized) ShowWindow(window, SW_MAXIMIZE);
+                pump();
+                for (int round = 0; round < 2; ++round) {
+                    if (maximized) ShowWindow(window, SW_MAXIMIZE);
+                    report << "MINIMIZE round=" << round << " dpi=" << GetDpiForWindow(window) << std::endl;
+                    traceWindow("test.before-minimize", window, round);
+                    ShowWindow(window, SW_MINIMIZE);
+                    const auto minPaints = paints;
+                    invalidate(); presentInkIfDue();
+                    pump();
+                    const bool wasMinimized = IsIconic(window);
+                    const bool noPresent = paints == minPaints;
+                    report << "MINIMIZED no_present=" << noPresent << std::endl;
+                    report << "RESTORE" << std::endl;
+                    const auto start = inputTime();
+                    if (round == 0) ShowWindow(window, SW_RESTORE);
+                    else PostMessageW(window, WM_SYSCOMMAND, SC_RESTORE, 0);
+                    pump(); UpdateWindow(window);
+                    const double ms = (inputTime() - start) * 1000;
+                    RECT frame{}, client{};
+                    GetWindowRect(window, &frame); GetClientRect(window, &client);
+                    POINT origin{}; ClientToScreen(window, &origin);
+                    MONITORINFO restored{sizeof(restored)};
+                    GetMonitorInfoW(MonitorFromWindow(window, MONITOR_DEFAULTTONEAREST), &restored);
+                    const auto work = restored.rcWork;
+                    const bool geometry = origin.x >= frame.left && origin.y >= frame.top &&
+                        origin.x + client.right <= frame.right && origin.y + client.bottom <= frame.bottom &&
+                        (!IsZoomed(window) || (origin.x == work.left && origin.y == work.top &&
+                                              client.right == work.right - work.left && client.bottom == work.bottom - work.top));
+                    report << "GEOMETRY pass=" << geometry << " zoomed=" << IsZoomed(window)
+                           << " frame=" << frame.left << ',' << frame.top << ',' << frame.right << ',' << frame.bottom
+                           << " client_origin=" << origin.x << ',' << origin.y
+                           << " client_size=" << client.right << 'x' << client.bottom << std::endl;
+                    const bool passed = noPresent && geometry && wasMinimized && !IsIconic(window) && sessions.size() == 2 &&
+                        sessions[0].history.current().size() == size_t(content == 1) &&
+                        sessions[1].history.current().size() == size_t(content == 2);
+                    ok = passed && ok;
+                    report << "END pass=" << passed << " restore_ms=" << ms << " paints=" << paints << std::endl;
+                }
+            }
+        }
+        report << "cross-screen-then-minimize covered by consecutive monitor placement; mixed DPI only if physically configured\n";
+        if (pdfMode) {
+            // Saving is deliberately issued while minimized, then polled via the
+            // normal message loop. No UI wait on a worker future is introduced.
+            auto &s = sessions[1];
+            s.history.commit(ink);
+            const auto expected = s.history.fingerprint();
+            s.saving = true;
+            ShowWindow(window, SW_MINIMIZE);
+            engine->save(s.id, s.history.current(), expected);
+            for (int wait = 0; wait < 30 && s.saving; ++wait) pump();
+            const bool saved = !s.saving && !s.history.dirty();
+            report << "BACKGROUND_SAVE " << saved << std::endl; ok = saved && ok;
+            auto pending = ink; pending.front().id = nextStroke++;
+            pending.front().points.back().x += 17;
+            s.history.commit(pending);
+            const auto writes = storage->recoveryWrites();
+            recoverLater(s);
+            for (int wait = 0; wait < 30 && storage->recoveryWrites() == writes; ++wait) pump();
+            const auto recovered = storage->read(s.path);
+            const bool recovery = recovered && recovered->strokes.size() == pending.size() &&
+                recovered->strokes.front().id == pending.front().id && s.history.dirty();
+            report << "BACKGROUND_RECOVERY " << recovery << std::endl; ok = recovery && ok;
+            ShowWindow(window, SW_RESTORE); pump();
+        }
+        for (const auto &s : sessions) engine->close(s.id);
+        sessions.clear(); active = -1;
+        smoke = true;
+        report << "RESULT " << ok << std::endl;
+        return ok;
     }
     bool navigationCheck() {
         std::ofstream report("navigation-check-results.txt");
@@ -2797,7 +3656,7 @@ struct App {
         check("one-axis-edge-keeps-other-axis-moving", doc()->scroll == 0 && std::abs(doc()->horizontal - 290) < .01);
         resetView();
         const double oldScale = doc()->scale;
-        const double available = width() - 148;
+        const double available = width() - sidebarWidth() - 148;
         const double centerBefore = (doc()->horizontal + available / 2) / oldScale;
         scroll(.5, x, y, 30, false, true, true);
         const double zoomScale = oldScale * std::sqrt(1.1);
@@ -2967,11 +3826,13 @@ struct App {
             heading(L"使用说明");
             row(0, L"工具参数", L"再次点击已选工具，可调整颜色、线宽与形状");
             menuRows.back().enabled = false;
-            row(0, L"阅读与搜索", L"指针拖选单页正文；在空白处拖动可平移页面");
+            row(0, L"文档导航", L"侧栏有章节、书签、缩略图和批注，Ctrl + 单击打开链接");
+            menuRows.back().enabled = false;
+            row(0, L"阅读与搜索", L"指针可跨页拖选，菜单可复制、高亮或添加下划线");
             menuRows.back().enabled = false;
             row(0, L"移动页面与缩放", L"空格 / 中键拖动 · Shift+滚轮横移 · Ctrl / Alt+滚轮缩放");
             menuRows.back().enabled = false;
-            row(0, L"保存与分享", L"笔迹写入 PDF；后台恢复记录不能代替主动保存");
+            row(0, L"保存与分享", L"可打印或导出无批注副本。请主动保存原文件中的笔记");
             menuRows.back().enabled = false;
             row(0, L"便携数据", L"迁移个人状态时，将 InkHorn-data 与 EXE 一起复制");
             menuRows.back().enabled = false;
@@ -3266,17 +4127,27 @@ struct App {
             const bool ready = doc() && !doc()->loading;
             heading(L"文件");
             item(1, commandLabel(1, L"打开 PDF…").c_str());
-            item(14, commandLabel(14, L"保存").c_str(), ready);
-            item(3, commandLabel(3, L"另存为…").c_str(), ready);
+            item(14, commandLabel(14, L"保存").c_str(), ready && !doc()->outputBusy);
+            item(3, commandLabel(3, L"另存为…").c_str(), ready && !doc()->outputBusy);
+            item(47, L"导出无批注副本…", ready && !doc()->saving && !doc()->outputBusy);
+            item(40, commandLabel(40, L"打印…").c_str(), ready && doc()->printAllowed && !doc()->saving && !doc()->outputBusy);
             item(2, commandLabel(2, L"关闭文件").c_str(), ready);
             heading(L"编辑");
             item(15, commandLabel(15, L"撤销").c_str(), ready && doc()->history.cursor > 0);
             item(16, commandLabel(16, L"重做").c_str(), ready && doc()->history.cursor + 1 < doc()->history.states.size());
             item(11, commandLabel(11, L"删除所选笔记").c_str(), ready && selected.has_value());
             item(20, commandLabel(20, L"复制所选文字").c_str(), ready && doc()->selectionPage >= 0);
+            item(42, commandLabel(42, L"高亮所选文字").c_str(), ready && doc()->selectionPage >= 0);
+            item(43, commandLabel(43, L"添加下划线").c_str(), ready && doc()->selectionPage >= 0);
             heading(L"阅读与显示");
+            item(48, L"后退\tAlt+←", ready && !doc()->reader.back.empty());
+            item(49, L"前进\tAlt+→", ready && !doc()->reader.forward.empty());
             item(19, commandLabel(19, L"在文档中查找").c_str(), ready);
-            item(4, commandLabel(4, L"适合宽度").c_str(), ready);
+            item(4, commandLabel(4, L"适合宽度").c_str(), ready, ready && doc()->fit && !doc()->whole);
+            item(45, L"适合整页", ready, ready && doc()->whole);
+            item(46, L"双页阅读", ready, ready && doc()->spread);
+            item(41, commandLabel(41, L"顺时针旋转 90°").c_str(), ready);
+            item(44, L"逆时针旋转 90°", ready);
             item(5, commandLabel(5, L"隐藏笔记").c_str(), ready, ready && doc()->hidden);
             item(6, commandLabel(6, L"全屏").c_str(), true, fullscreen);
             heading(L"偏好");
@@ -3421,10 +4292,17 @@ struct App {
         case 3:
             save(true);
             break;
-        case 4:
-            if (doc())
-                doc()->fit = true;
-            layout();
+        case 4: case 41: case 44: case 45: case 46:
+            viewCommand(command);
+            break;
+        case 40: case 47:
+            outputDocument(command == 40);
+            break;
+        case 42: case 43:
+            markupSelection(command == 42 ? Kind::Highlight : Kind::Underline);
+            break;
+        case 48: case 49:
+            historyJump(command == 49);
             break;
         case 5:
             if (doc())
@@ -3589,15 +4467,17 @@ struct App {
                 return;
             finishGesture();
             double ratio = std::clamp(scale, .1, 4.0) / s->scale;
-            const double available = width() - 148;
-            const double pageWidth = s->pages.empty() ? 595 : s->pages[size_t(s->page)].w;
+            const double available = width() - sidebarWidth() - 148;
+            const double pageWidth = s->pages.empty() ? 595 : s->rowSize(s->page).w;
+            const double gap = s->gap(s->page);
             const double focusX = anchor ? anchor->x - paperLeft() : available / 2;
             const double focusY = anchor ? anchor->y - header() : bodyHeight() / 2;
-            const double centerX = s->horizontal + focusX - std::max(0.0, (available - pageWidth * s->scale) / 2);
-            s->scroll = (s->scroll + focusY) * ratio - focusY;
+            const double centerX = s->horizontal + focusX - std::max(0.0, (available - gap - pageWidth * s->scale) / 2);
+            const double gapOffset = (s->page / s->columns()) * 18.;
+            s->scroll = (s->scroll + focusY - gapOffset) * ratio + gapOffset - focusY;
             s->scale = std::clamp(scale, .1, 4.0);
-            s->horizontal = centerX * ratio + std::max(0.0, (available - pageWidth * s->scale) / 2) - focusX;
-            s->fit = false;
+            s->horizontal = centerX * ratio + std::max(0.0, (available - gap - pageWidth * s->scale) / 2) - focusX;
+            s->fit = s->whole = false;
             engine->cancelRender(s->id);
             s->pending = -1;
             s->pendingTicket = 0;
@@ -3628,10 +4508,7 @@ struct App {
         if (edit == pageEdit) {
             valid = valid && std::floor(value) == value && value >= 1 && value <= s->pages.size();
             if (valid) {
-                s->page = int(value) - 1;
-                s->scroll = std::max(0.0, topOf(s->page) - 20);
-                clampScroll();
-                requestPage();
+                jump({int(value) - 1});
             }
         } else {
             valid = valid && value >= 10 && value <= 400;
@@ -3662,7 +4539,8 @@ struct App {
             ++eraseRevision;
     }
     void down(double x, double y, bool barrel = false, double pressure = .5, bool pressureValid = false,
-              double sampleTime = inputTime(), bool panRequested = false, bool preciseRequested = false) {
+              double sampleTime = inputTime(), bool panRequested = false, bool preciseRequested = false,
+              bool ctrlClick = false) {
         RuntimeStage stage(RuntimeThread::Ui, "ui.ink-down");
         stopInertia();
         if (closePrompt) {
@@ -3671,6 +4549,7 @@ struct App {
                 answerClosePrompt(button);
             return;
         }
+        if (doc()) doc()->reader.linkTicket = 0;
         const bool wasPanelOpen = panel != nullptr;
         if (searchInput(x, y))
             return;
@@ -3700,12 +4579,27 @@ struct App {
                 if (x < 44) {
                     if (!wasPanelOpen || previousPanel != PanelKind::Functions)
                         functionsMenu();
+                } else if (readerHit(x, y) == 0) {
+                    sidebarClick(x, y);
                 } else if (x >= fileLeft()) {
                     if (!wasPanelOpen || previousPanel != PanelKind::Files)
                         fileMenu();
                 }
                 return;
             }
+            return;
+        }
+        if (x >= 0 && x < sidebarWidth()) {
+            gesture = Gesture::Sidebar;
+            lastScreen = {x, y};
+            sidebarMoved = false;
+            sidebarStart = doc()->reader.offset();
+            return;
+        }
+        if (auto r = rail(); r.contains(x, y) && !panRequested && !spacePanHeld) {
+            gesture = Gesture::Rail;
+            railGrab = y >= r.position && y <= r.position + r.thumb ? y - r.position : r.thumb / 2;
+            dragRail(y);
             return;
         }
         if (toolbarHandle(x, y)) {
@@ -3770,6 +4664,10 @@ struct App {
         }
         gesturePage = page;
         startPoint = pagePoint(x, y, page);
+        if (ctrlClick && !wasPanelOpen) {
+            gesture = Gesture::Link;
+            return;
+        }
         int effective = barrel ? 3 : tool;
         if (effective != 0)
             s->selectionPage = -1;
@@ -3796,7 +4694,9 @@ struct App {
             if (!selected && s->textCache.contains(page)) {
                 int character = s->textCache.at(page)->hit(startPoint, 2 / s->scale);
                 if (character >= 0) {
-                    s->selectionPage = page;
+                    s->selectionPage = s->selectionEnd = page;
+                    selectionMouse = {x, y};
+                    s->selectionTip = startPoint;
                     s->selectionFirst = s->selectionLast = character;
                     gesture = Gesture::Text;
                 }
@@ -3819,11 +4719,31 @@ struct App {
     }
     void move(double x, double y, double pressure = .5, bool pressureValid = false,
               double sampleTime = inputTime()) {
+        if (gesture == Gesture::Rail) {
+            dragRail(y);
+            return;
+        }
+        if (gesture == Gesture::Sidebar) {
+            if (std::hypot(x - lastScreen.x, y - lastScreen.y) > 4) sidebarMoved = true;
+            if (sidebarMoved && lastScreen.y >= listTop()) {
+                doc()->reader.offset() = sidebarStart + lastScreen.y - y;
+                visibleRows();
+                invalidate();
+            }
+            return;
+        }
+        if (gesture == Gesture::Link) {
+            if (std::hypot(x - lastScreen.x, y - lastScreen.y) <= 4) return;
+            // Re-enter ordinary text, ink or pan handling from the actual down point.
+            gesture = Gesture::None;
+            down(lastScreen.x, lastScreen.y);
+        }
         if (gesture == Gesture::Toolbar) {
             const auto r = toolbar();
             toolbarMoved = true;
             toolbarAnchorX = std::clamp(
-                (x - toolbarGrabX - 12) / std::max(1.0, width() - (r.right - r.left) - 24), 0.0, 1.0);
+                (x - toolbarGrabX - sidebarWidth() - 12) /
+                    std::max(1.0, width() - sidebarWidth() - (r.right - r.left) - 36), 0.0, 1.0);
             toolbarAnchorY = std::clamp((y - toolbarGrabY - header() - 12) /
                                             std::max(1.0, bodyHeight() - (r.bottom - r.top) - 24),
                                         0.0, 1.0);
@@ -3857,11 +4777,21 @@ struct App {
             return;
         auto p = pagePoint(x, y, gesturePage);
         if (gesture == Gesture::Text) {
-            if (s->textCache.contains(gesturePage)) {
-                int character = s->textCache.at(gesturePage)->nearest(p);
-                if (character >= 0)
-                    s->selectionLast = character;
+            selectionMouse = {x, y};
+            int end = pageAt(std::clamp(x, paperLeft(), paperRight()), y);
+            if (end < 0) {
+                end = std::min(firstPageAt(y - header() + s->scroll - 9), int(s->pages.size()) - 1);
+                if (s->spread && end + 1 < int(s->pages.size()) && x > pageLeft(end + 1) - 7) ++end;
             }
+            if (std::abs(end - gesturePage) >= 32) {
+                if (toast.empty()) showToast(L"一次最多选择 32 页", true);
+                return;
+            }
+            s->selectionEnd = end;
+            s->selectionTip = pagePoint(x, y, end);
+            auto found = s->textCache.find(end);
+            s->selectionLast = found != s->textCache.end() ? found->second->nearest(s->selectionTip) : -1;
+            requestText();
             invalidate();
             return;
         }
@@ -3931,14 +4861,35 @@ struct App {
         preciseContactPan = false;
         verticalContactPan = false;
         contactPanAxis.reset();
-        if (s && completed == Gesture::Pan && !scrolling())
+        if (completed == Gesture::Rail) railUntil = inputTime() + .95;
+        if (s && (completed == Gesture::Rail || completed == Gesture::Pan) && !scrolling())
             rememberView();
         if (s && (completed == Gesture::Draw || completed == Gesture::Move || completed == Gesture::Erase))
             recoverLater(*s);
         liveValid = false;
         invalidate();
     }
-    void releaseAt(double x, double y) {
+    void releaseAt(double x, double y, bool ctrlClick = false) {
+        if (gesture == Gesture::Sidebar) {
+            move(x, y);
+            finishGesture();
+            if (!sidebarMoved && x >= 0 && x < sidebarWidth())
+                sidebarClick(lastScreen.x, lastScreen.y);
+            requestThumbnail();
+            return;
+        }
+        if (gesture == Gesture::Link) {
+            if (ctrlClick && std::hypot(x - lastScreen.x, y - lastScreen.y) <= 4 &&
+                pageAt(x, y) == gesturePage) {
+                auto &session = *doc();
+                session.reader.linkTicket = nextRenderTicket++;
+                cancelPreview(session);
+                if (!smoke)
+                    engine->link(session.id, gesturePage, startPoint, session.reader.linkTicket);
+            }
+            finishGesture();
+            return;
+        }
         // End at the real tip location without feeding pen-up's zero pressure into the filter.
         auto *s = doc();
         if (s && gesture == Gesture::Draw && gesturePage >= 0 &&
@@ -4498,6 +5449,17 @@ struct App {
         shapes.clear();
         invalidate();
     }
+    void finishInterruptedInput() {
+        // A lost capture/deactivation can happen before pen-up. Preserve the
+        // samples/edits already received; explicit Esc still cancels normally.
+        if (doc()) doc()->reader.linkTicket = 0;
+        if (gesture != Gesture::None) finishGesture();
+        cancelGesture();
+        spacePanHeld = altWheelZoomed = penTemporaryEraser = penNear = false;
+        pinchDistance = 0;
+        lastPenInput = -1e12;
+        if (GetCapture() == window) ReleaseCapture();
+    }
     void deleteSelected() {
         if (auto *s = doc(); s && selected && !s->hidden) {
             auto next = s->history.current();
@@ -4519,6 +5481,15 @@ struct App {
         if (!std::isfinite(delta) || delta == 0 || gesture != Gesture::None || y < header())
             return;
         const auto action = wheelAction(horizontalMessage, control, alt, shift);
+        if (sidebarWidth() && x < sidebarWidth() && action == WheelAction::Vertical && !precise) {
+            stopInertia();
+            doc()->reader.offset() -= delta * 86;
+            visibleRows();
+            hover(x, y);
+            requestThumbnail();
+            invalidate();
+            return;
+        }
         if (toolbarContains(x, y) && action == WheelAction::Vertical) {
             stopInertia();
             auto r = toolbar();
@@ -4566,7 +5537,7 @@ struct App {
         const unsigned command = LOWORD(request);
         const bool precise = driverPanActive || recentPenInput(time);
         double distance{};
-        const double viewport = horizontal ? width() - 148 : bodyHeight();
+        const double viewport = horizontal ? width() - sidebarWidth() - 148 : bodyHeight();
         switch (command) {
         case SB_THUMBPOSITION:
         case SB_THUMBTRACK: {
@@ -4656,6 +5627,65 @@ struct App {
                 MessageBoxW(window, r->error.c_str(), L"引擎初始化", MB_OK | MB_ICONERROR);
             return;
         }
+        if (r->type == Result::Type::Password) {
+            const auto id = i->id;
+            const auto path = i->path;
+            const bool submitted = requestPassword(window, path.filename().wstring(), !r->error.empty(),
+                [&](std::wstring_view secret) { engine->open(id, path, secret); });
+            if (!submitted) {
+                auto found = std::find_if(sessions.begin(), sessions.end(), [=](const Session &s) { return s.id == id; });
+                if (found != sessions.end()) {
+                    int n = int(found - sessions.begin());
+                    sessions.erase(found);
+                    if (active == n) active = std::min(n, int(sessions.size()) - 1);
+                    else if (active > n) --active;
+                    notice.clear();
+                    layout();
+                }
+            }
+            return;
+        }
+        if (r->type == Result::Type::Exported || r->type == Result::Type::Printed ||
+            r->type == Result::Type::OutputError) {
+            i->outputBusy = false;
+            if (r->type == Result::Type::OutputError)
+                MessageBoxW(window, r->error.c_str(), L"打印或导出失败", MB_ICONWARNING);
+            else
+                showToast(r->type == Result::Type::Printed ? L"已提交打印任务" : L"无批注副本已导出");
+            return;
+        }
+        auto &nav = i->reader;
+        if (r->type == Result::Type::Link) {
+            if (!nav.linkTicket || r->navigationTicket != nav.linkTicket) return;
+            nav.linkTicket = 0;
+            if (&*i != doc() || presentationPaused() || gesture != Gesture::None || closePrompt ||
+                i->closing || windowMoving || panel) return;
+            if (r->destination.page >= 0)
+                jump(r->destination);
+            else if (webLinkAllowed(r->url)) {
+                if (!smoke && INT_PTR(ShellExecuteW(window, L"open", r->url.c_str(), nullptr, nullptr, SW_SHOWNORMAL)) <= 32)
+                    showToast(L"无法打开默认浏览器", true);
+            } else if (!r->error.empty())
+                showToast(r->error, true);
+            return;
+        }
+        if (r->type == Result::Type::Thumbnail) {
+            if (!nav.thumbnailTicket || r->navigationTicket != nav.thumbnailTicket) return;
+            nav.pendingThumbnail = -1;
+            nav.thumbnailTicket = 0;
+            int page = r->bitmap.page;
+            i->thumbnails[page] = {std::move(r->bitmap), {}};
+            // Keep a bounded neighborhood, including failed previews so they do not spin.
+            while (i->thumbnails.size() > ReaderNavigation::thumbnailLimit) {
+                auto lo = i->thumbnails.begin(), hi = std::prev(i->thumbnails.end());
+                i->thumbnails.erase(page - lo->first > hi->first - page ? lo : hi);
+            }
+            if (&*i == doc() && !presentationPaused()) {
+                requestThumbnail();
+                invalidate();
+            }
+            return;
+        }
         if (r->renderTicket && r->renderTicket != i->pendingTicket)
             return;
         if (r->type == Result::Type::Text) {
@@ -4664,13 +5694,16 @@ struct App {
             const bool search = i->pendingSearch;
             i->pendingText = -1;
             if (r->text) {
-                if (!search || std::abs(r->textPage - i->page) <= 2)
+                if (i->selectionPage >= 0 && r->textPage == i->selectionEnd && i->selectionLast < 0)
+                    i->selectionLast = r->text->nearest(i->selectionTip);
+                if (!search || i->selects(r->textPage) || std::abs(r->textPage - i->page) <= 2)
                     i->textCache[r->textPage] = std::move(r->text);
-                while (i->textCache.size() > 8) {
+                size_t pinned = i->selectionPage >= 0 ? size_t(std::abs(i->selectionEnd - i->selectionPage)) : 0;
+                while (i->textCache.size() > 8 + pinned) {
                     auto victim = i->textCache.end();
                     int farthest = -1;
                     for (auto entry = i->textCache.begin(); entry != i->textCache.end(); ++entry) {
-                        if (entry->first == i->selectionPage || entry->first == r->textPage)
+                        if (i->selects(entry->first) || entry->first == r->textPage)
                             continue;
                         int distance = std::abs(entry->first - i->page);
                         if (distance > farthest) { victim = entry; farthest = distance; }
@@ -4703,6 +5736,15 @@ struct App {
         if (r->type == Result::Type::Opened) {
             i->loading = false;
             i->pages = std::move(r->info.pages);
+            nav.chapters = std::move(r->info.chapters);
+            nav.external = std::move(r->info.notes);
+            i->printAllowed = r->info.printAllowed;
+            nav.limited = r->info.outlineLimited;
+            nav.rebuild();
+            if (storage) {
+                nav.marks = storage->readBookmarks(i->path);
+                std::erase_if(nav.marks, [&](Bookmark m) { return m.page >= int(i->pages.size()); });
+            }
             i->history.reset(std::move(r->info.strokes));
             i->sourceStamp = r->info.sourceStamp;
             i->sourceSize = r->info.sourceSize;
@@ -4715,6 +5757,9 @@ struct App {
                     i->horizontal = view->horizontal;
                     i->fit = view->fit;
                     i->hidden = view->hidden;
+                    i->rotation = view->rotation;
+                    i->spread = view->spread;
+                    i->whole = view->whole;
                 }
             if (storage) {
                 if (auto recovered = storage->read(i->path)) {
@@ -4751,8 +5796,11 @@ struct App {
         } else if (r->type == Result::Type::Saved) {
             i->saving = false;
             i->history.saved = r->saveFingerprint;
-            if (storage && i->path != r->path)
+            if (storage && i->path != r->path) {
                 storage->erase(i->path);
+                nav.marks = storage->readBookmarks(r->path);
+                std::erase_if(nav.marks, [&](Bookmark m) { return m.page >= int(i->pages.size()); });
+            }
             i->path = r->path;
             rememberRecent(i->path);
             i->sourceStamp = r->sourceStamp;
@@ -5591,10 +6639,18 @@ struct App {
         }
         case WM_NCCALCSIZE:
             if (w) {
-                if (IsZoomed(h) && !a->fullscreen) {
+                if (IsZoomed(h) && !IsIconic(h) && !a->fullscreen) {
                     MONITORINFO monitor{};
                     monitor.cbSize = sizeof(monitor);
-                    if (GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &monitor))
+                    const auto proposed = reinterpret_cast<NCCALCSIZE_PARAMS *>(l)->rgrc[0];
+                    runtimeEvent(RuntimeThread::Ui, "nccalc.proposed.xy", proposed.left, proposed.top);
+                    runtimeEvent(RuntimeThread::Ui, "nccalc.proposed.wh", proposed.right - proposed.left, proposed.bottom - proposed.top);
+                    runtimeEvent(RuntimeThread::Ui, "nccalc.current-monitor", reinterpret_cast<INT_PTR>(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)));
+                    runtimeEvent(RuntimeThread::Ui, "nccalc.proposed-monitor", reinterpret_cast<INT_PTR>(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST)));
+                    // During restore USER32 has updated the show state but the
+                    // HWND may still have its minimized/previous-screen rectangle.
+                    // The new client rect must use the proposed destination.
+                    if (GetMonitorInfoW(MonitorFromRect(&proposed, MONITOR_DEFAULTTONEAREST), &monitor))
                         reinterpret_cast<NCCALCSIZE_PARAMS *>(l)->rgrc[0] = monitor.rcWork;
                 }
             }
@@ -5684,11 +6740,37 @@ struct App {
             SetTimer(h, 1, 150, nullptr);
             return 0;
         }
-        case WM_SIZE:
+        case WM_SIZE: {
+            RuntimeStage stage(RuntimeThread::Ui, "wm.size");
+            traceWindow("WM_SIZE", h, w);
+            a->minimized = w == SIZE_MINIMIZED;
+            if (a->minimized) {
+                a->finishInterruptedInput();
+                a->cancelTitlePress();
+                a->clearMergeTarget();
+                KillTimer(h, windowDragTimer);
+                KillTimer(h, 3);
+                a->closePanel();
+                // Cancel preview work only. PDF saves and recovery writes continue.
+                for (auto &s : a->sessions) {
+                    a->engine->cancelRender(s.id);
+                    a->engine->cancelText(s.id);
+                    a->cancelPreview(s);
+                    s.reader.linkTicket = 0;
+                    s.pending = s.pendingText = -1;
+                    s.pendingTicket = 0;
+                    s.textTicket = a->nextTextTicket++;
+                }
+                return 0;
+            }
+            if (!LOWORD(l) || !HIWORD(l)) return 0;
             if (a->windowMoving && !a->windowResizing) {
                 // Temporary attraction feedback does not change fit/zoom or queue PDF renders.
                 if (a->target)
-                    a->target->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l)));
+                    { RuntimeStage resize(RuntimeThread::Ui, "d2d.hwnd.Resize.preview");
+                      const auto hr = a->target->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l)));
+                      runtimeEvent(RuntimeThread::Ui, "d2d.Resize.result", hr);
+                      if (FAILED(hr)) a->releaseGraphics(); }
                 a->invalidate();
                 return 0;
             }
@@ -5701,14 +6783,34 @@ struct App {
             a->inkUnavailable = false;
             if (a->panel)
                 a->closePanel();
-            if (w == SIZE_MINIMIZED)
-                return 0;
             if (a->target)
-                a->target->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l)));
+                { RuntimeStage resize(RuntimeThread::Ui, "d2d.hwnd.Resize");
+                  const auto hr = a->target->Resize(D2D1::SizeU(LOWORD(l), HIWORD(l)));
+                  runtimeEvent(RuntimeThread::Ui, "d2d.Resize.result", hr);
+                  if (FAILED(hr)) a->releaseGraphics(); }
             if (a->pageEdit)
                 a->layout();
             return 0;
+        }
+        case WM_SHOWWINDOW:
+            traceWindow("WM_SHOWWINDOW", h, w);
+            if (!w) {
+                a->stopInertia();
+                a->finishInterruptedInput();
+            } else {
+                a->layout();
+                a->invalidate();
+            }
+            break;
+        case WM_DISPLAYCHANGE:
+            traceWindow("WM_DISPLAYCHANGE", h, w);
+            a->releaseGraphics();
+            a->layout();
+            a->invalidate();
+            return 0;
         case WM_DPICHANGED: {
+            RuntimeStage stage(RuntimeThread::Ui, "wm.dpiChanged");
+            traceWindow("WM_DPICHANGED", h, w);
             a->closePanel();
             a->releaseGraphics();
             auto *r = reinterpret_cast<RECT *>(l);
@@ -5775,6 +6877,22 @@ struct App {
                 return 0;
             }
             if (w == 1) {
+                if (a->railUntil && inputTime() >= a->railUntil) {
+                    a->railUntil = 0;
+                    if (!a->presentationPaused()) a->invalidate();
+                }
+                if (a->gesture == Gesture::Text && a->mouseContact && a->doc() && !a->presentationPaused()) {
+                    auto p = a->selectionMouse;
+                    auto *s = a->doc();
+                    double dy = p.y < a->header() + 22 ? -55 : p.y > a->height() - 22 ? 55 : 0;
+                    double dx = p.x < a->paperLeft() ? -40 : p.x > a->paperRight() ? 40 : 0;
+                    if (dy || dx) {
+                        s->scroll += dy;
+                        s->horizontal += dx;
+                        a->clampScroll();
+                        a->move(p.x, p.y);
+                    }
+                }
                 a->expireToast(inputTime());
                 a->requestPage();
                 if (a->storage && !a->storage->lastError().empty()) {
@@ -5816,7 +6934,8 @@ struct App {
                     return 0;
                 }
             }
-            a->down(GET_X_LPARAM(l) / a->dpi(), GET_Y_LPARAM(l) / a->dpi());
+            a->down(GET_X_LPARAM(l) / a->dpi(), GET_Y_LPARAM(l) / a->dpi(), false, .5, false,
+                    inputTime(), false, false, (w & (MK_CONTROL | MK_SHIFT)) == MK_CONTROL && GetKeyState(VK_MENU) >= 0);
             a->mouseContact = a->gesture != Gesture::None;
             if (a->mouseContact)
                 SetCapture(h);
@@ -5856,6 +6975,8 @@ struct App {
             }
             return 0;
         case WM_MOUSELEAVE:
+            a->railHover = false;
+            a->sidebarHover = -1;
             a->hoverControl = -1;
             a->invalidate();
             return 0;
@@ -5870,8 +6991,10 @@ struct App {
             }
             if (!a->mouseContact)
                 return 0;
-            a->releaseAt(GET_X_LPARAM(l) / a->dpi(), GET_Y_LPARAM(l) / a->dpi());
+            a->releaseAt(GET_X_LPARAM(l) / a->dpi(), GET_Y_LPARAM(l) / a->dpi(),
+                         (w & (MK_CONTROL | MK_SHIFT)) == MK_CONTROL && GetKeyState(VK_MENU) >= 0);
             a->mouseContact = false;
+            a->hover(GET_X_LPARAM(l) / a->dpi(), GET_Y_LPARAM(l) / a->dpi());
             ReleaseCapture();
             a->presentInkIfDue();
             return 0;
@@ -5980,6 +7103,7 @@ struct App {
                             a->closePanel();
                         }
                         if (!a->doc() || a->closePrompt || p.y / a->dpi() < a->header() ||
+                            p.x / a->dpi() < a->sidebarWidth() || a->rail().contains(p.x / a->dpi(), p.y / a->dpi()) ||
                             a->toolbarContains(p.x / a->dpi(), p.y / a->dpi()))
                             a->down(p.x / a->dpi(), p.y / a->dpi());
                         else
@@ -5990,7 +7114,8 @@ struct App {
                     else if (m == WM_POINTERUP) {
                         a->releaseAt(p.x / a->dpi(), p.y / a->dpi());
                         a->activePointer = 0;
-                    } else if (a->gesture == Gesture::Pan || a->gesture == Gesture::Toolbar)
+                    } else if (a->gesture == Gesture::Pan || a->gesture == Gesture::Toolbar ||
+                               a->gesture == Gesture::Sidebar || a->gesture == Gesture::Rail)
                         a->move(p.x / a->dpi(), p.y / a->dpi());
                 }
                 return 0;
@@ -6000,13 +7125,13 @@ struct App {
         case WM_POINTERCAPTURECHANGED:
             // Windows also sends this after a normal pen-up. Do not cancel its new inertia.
             if (a->gesture != Gesture::None)
-                a->cancelGesture();
+                a->finishInterruptedInput();
             a->activePointer = 0;
             return 0;
         case WM_CAPTURECHANGED:
             a->titlePressed = false;
-            if (a->mouseContact && a->gesture != Gesture::None)
-                a->cancelGesture();
+            if (a->mouseContact)
+                a->finishInterruptedInput();
             return 0;
         case WM_CANCELMODE:
             a->moveCancelled = true;
@@ -6014,10 +7139,11 @@ struct App {
             KillTimer(h, windowDragTimer);
             a->cancelTitlePress();
             a->clearMergeTarget();
-            a->cancelGesture();
+            a->finishInterruptedInput();
             a->activePointer = 0;
             return 0;
         case WM_ACTIVATEAPP:
+            traceWindow("WM_ACTIVATEAPP", h, w);
             if (!w) {
                 a->pinchDistance = 0;
                 a->spacePanHeld = a->altWheelZoomed = false;
@@ -6027,20 +7153,18 @@ struct App {
                 a->clearMergeTarget();
                 a->penNear = a->penTemporaryEraser = false;
                 a->closePanel();
-                a->cancelGesture();
+                a->finishInterruptedInput();
             }
             return 0;
         case WM_ACTIVATE:
+            traceWindow("WM_ACTIVATE", h, w);
             if (LOWORD(w) != WA_INACTIVE)
                 lastActive = a;
             else
                 a->spacePanHeld = false;
             break;
         case WM_KILLFOCUS:
-            a->endDriverPan();
-            a->lastPenInput = -1e12;
-            a->pinchDistance = 0;
-            a->spacePanHeld = a->altWheelZoomed = false;
+            a->finishInterruptedInput();
             break;
         case WM_KEYUP:
             if (w == VK_SPACE) { a->holdPan(false); return 0; }
@@ -6064,7 +7188,16 @@ struct App {
                 return 0;
             }
             break;
+        case WM_XBUTTONUP:
+            if (!a->closePrompt && !a->panel)
+                a->historyJump(GET_XBUTTON_WPARAM(w) == XBUTTON2);
+            return TRUE;
         case WM_SYSKEYDOWN:
+            if ((w == VK_LEFT || w == VK_RIGHT) && (l & (1LL << 29)) && !a->panel && !a->closePrompt &&
+                GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_SHIFT) >= 0) {
+                a->historyJump(w == VK_RIGHT);
+                return 0;
+            }
             if (w != VK_F10 || GetKeyState(VK_MENU) < 0) break;
             [[fallthrough]];
         case WM_KEYDOWN: {
@@ -6093,6 +7226,7 @@ struct App {
             if (a->shortcutKey(w))
                 return 0;
             if (w == VK_ESCAPE) {
+                if (a->doc()) a->doc()->reader.linkTicket = 0;
                 a->stopInertia();
                 if (a->searchVisible)
                     a->closeSearch();
@@ -6184,6 +7318,9 @@ struct App {
         return DefWindowProcW(h, m, w, l);
     }
 };
+#ifdef INKHORN_READER_TEST
+#include "../tests/reader_smoke.hpp"
+#endif
 int run(HINSTANCE instance, int show) {
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     int argumentCount{};
@@ -6198,7 +7335,8 @@ int run(HINSTANCE instance, int show) {
     };
     const bool testMode = hasFlag(L"--smoke-test") || hasFlag(L"--performance-test") ||
         hasFlag(L"--profile-scroll") || hasFlag(L"--ink-quality-test") || hasFlag(L"--short-stroke-test") ||
-        hasFlag(L"--settings-test") || hasFlag(L"--navigation-test");
+        hasFlag(L"--settings-test") || hasFlag(L"--navigation-test") || hasFlag(L"--display-lifecycle-test") ||
+        hasFlag(L"--display-pdf-test") || hasFlag(L"--window-lifecycle-test") || hasFlag(L"--reader-test");
     wchar_t executable[32768]{};
     GetModuleFileNameW(nullptr, executable, DWORD(std::size(executable)));
     std::wstring brokerName = instanceKey(executable);
@@ -6331,6 +7469,24 @@ int run(HINSTANCE instance, int show) {
     ShowWindow(h, a.smoke ? SW_HIDE : show);
     UpdateWindow(h);
     a.layout();
+#ifdef INKHORN_READER_TEST
+    if (hasFlag(L"--reader-test")) {
+        const bool ok = readerSmoke(a);
+        DestroyWindow(h);
+        return ok ? 0 : 13;
+    }
+#endif
+    if (hasFlag(L"--window-lifecycle-test")) {
+        const bool ok = a.windowLifecycleCheck();
+        DestroyWindow(h);
+        return ok ? 0 : 12;
+    }
+    if (hasFlag(L"--display-lifecycle-test") || hasFlag(L"--display-pdf-test")) {
+        a.runtimeMonitor = std::make_shared<RuntimeMonitor>(std::filesystem::current_path() / "display-diagnostics");
+        const bool ok = a.displayLifecycleCheck(hasFlag(L"--display-pdf-test"));
+        DestroyWindow(h);
+        return ok ? 0 : 11;
+    }
     if (hasFlag(L"--navigation-test")) {
         a.paint();
         const bool ok = a.navigationCheck();

@@ -15,7 +15,7 @@ struct ShortcutDefinition {
     const wchar_t *label;
     KeyChord defaults;
 };
-inline constexpr std::array<ShortcutDefinition, 25> shortcutDefinitions{{
+inline constexpr std::array<ShortcutDefinition, 29> shortcutDefinitions{{
     ShortcutDefinition{1, L"打开 PDF", {'O', 1}},
     {14, L"保存", {'S', 1}}, {3, L"另存为", {'S', 3}}, {2, L"关闭当前文档", {'W', 1}},
     {22, L"下一个文档", {VK_TAB, 1}}, {23, L"上一个文档", {VK_TAB, 3}},
@@ -26,7 +26,9 @@ inline constexpr std::array<ShortcutDefinition, 25> shortcutDefinitions{{
     {30, L"指针 / 选择", {'1', 0}}, {31, L"笔 1", {'2', 0}}, {32, L"笔 2", {'3', 0}},
     {33, L"橡皮", {'E', 0}}, {34, L"荧光笔", {'H', 0}}, {35, L"形状", {'S', 0}},
     {9, L"打开设置", {VK_OEM_COMMA, 1}},
-    {17, L"笔输入诊断", {'D', 3}}, {18, L"打开诊断目录", {'L', 3}}
+    {17, L"笔输入诊断", {'D', 3}}, {18, L"打开诊断目录", {'L', 3}},
+    {40, L"打印", {'P', 1}}, {41, L"顺时针旋转", {'R', 1}},
+    {42, L"高亮所选文字", {'H', 1}}, {43, L"下划线标记", {'U', 1}},
 }};
 class Shortcuts {
     std::array<KeyChord, shortcutDefinitions.size()> keys_{};
@@ -78,10 +80,10 @@ class Shortcuts {
     bool read(std::istream &in) {
         std::string magic;
         size_t count{};
-        if (!(in >> magic >> count) || magic != "PBKEY1" || count != keys_.size())
+        if (!(in >> magic >> count) || magic != "PBKEY1" || (count != keys_.size() && count != 25))
             return false;
-        auto next = keys_;
-        for (size_t i = 0; i < keys_.size(); ++i) {
+        auto next = Shortcuts{}.keys_;
+        for (size_t i = 0; i < count; ++i) {
             int command{};
             if (!(in >> command >> next[i].key >> next[i].modifiers) ||
                 command != shortcutDefinitions[i].command || !valid(next[i]))
@@ -90,6 +92,10 @@ class Shortcuts {
                 if (next[j] == next[i])
                     return false;
         }
+        // Keep legacy custom bindings even when a new default uses the same chord.
+        for (size_t i = count; i < keys_.size(); ++i)
+            for (size_t j = 0; j < i; ++j)
+                if (next[i] == next[j]) next[i] = {};
         keys_ = next; // A damaged extension never partially overwrites working bindings.
         return true;
     }

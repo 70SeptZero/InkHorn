@@ -24,6 +24,16 @@ int main() {
         require(shortcuts.assign(0, {'Q', 3}) && !shortcuts.match({'O', 1}) && shortcuts.match({'Q', 3}) == 1,
                 "reassign must stop the old key from triggering the command");
         require(shortcuts.assign(1, {}) && !shortcuts.match({'S', 1}), "disabled shortcut");
+        std::ostringstream legacy;
+        legacy << "PBKEY1 25";
+        Shortcuts migrated;
+        for (size_t i = 0; i < 25; ++i) {
+            auto key = i ? migrated.at(i) : KeyChord{'P', 1};
+            legacy << ' ' << shortcutDefinitions[i].command << ' ' << key.key << ' ' << key.modifiers;
+        }
+        std::istringstream old(legacy.str());
+        require(migrated.read(old) && migrated.match({'P', 1}) == 1 && !migrated.forCommand(40).key &&
+                migrated.match({'R', 1}) == 41, "legacy bindings take priority over new defaults");
         std::ostringstream saved;
         shortcuts.write(saved);
         Shortcuts restored;

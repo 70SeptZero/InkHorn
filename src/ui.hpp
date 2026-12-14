@@ -13,6 +13,9 @@ inline constexpr Color surface{250, 251, 254, 255}, inset{242, 244, 249, 255}, t
 Color tintSurface(Color color, double amount = .12);
 void toolGlyph(ID2D1RenderTarget *target, ID2D1SolidColorBrush *brush, ID2D1StrokeStyle *style, int tool,
                D2D1_RECT_F box, Color color);
+enum class ReaderGlyph { Sidebar, Outline, Bookmark, Thumbnails, Notes, Add, Remove, Expanded, Collapsed };
+void readerGlyph(ID2D1RenderTarget *, ID2D1SolidColorBrush *, ID2D1StrokeStyle *,
+                 ReaderGlyph, D2D1_RECT_F, Color);
 enum class WindowGlyph { Minimize, Maximize, Restore, Close };
 void windowGlyph(ID2D1RenderTarget *target, ID2D1SolidColorBrush *brush, ID2D1StrokeStyle *style,
                  WindowGlyph glyph, D2D1_RECT_F box, Color color);

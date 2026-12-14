@@ -15,6 +15,7 @@ struct PageText {
     int page{};
     bool copyAllowed{true};
     bool boundariesKnown{};
+    int rotation{}; // Intrinsic /Rotate in clockwise quarter turns.
     std::vector<TextCharacter> characters;
     int hit(Point p, double tolerance = 2) const {
         for (size_t i = 0; i < characters.size(); ++i) {
@@ -65,6 +66,23 @@ inline std::wstring selectedText(const PageText &page, int first, int last) {
         appendUnicode(out, page.characters[i].unicode);
     return out;
 }
+// Rotate about the origin to group glyphs along their natural baseline.
+inline Bounds rotateTextBox(Bounds b, int turn) {
+    switch (turn) {
+    case 1: return {-b.b, b.l, -b.t, b.r};
+    case 2: return {-b.r, -b.b, -b.l, -b.t};
+    case 3: return {b.t, -b.r, b.b, -b.l};
+    default: return b;
+    }
+}
+inline Stroke textMarkup(uint64_t id, const PageText &page, Bounds b, Kind kind, Color tone) {
+    // Preserve the reading-order top-left and bottom-right corners in the
+    // existing page coordinate system, including after moving the annotation.
+    Point corners[] = {{b.l, b.t}, {b.r, b.t}, {b.r, b.b}, {b.l, b.b}};
+    int turn = page.rotation & 3;
+    double em = turn % 2 ? b.r - b.l : b.b - b.t;
+    return {id, page.page, kind, tone, std::clamp(em * .09, .65, 2.), {corners[turn], corners[(turn + 2) % 4]}};
+}
 inline std::vector<Bounds> textBoxes(const PageText &page, int first, int last) {
     std::vector<Bounds> boxes;
     for (int i = std::max(0, std::min(first, last));
@@ -72,19 +90,22 @@ inline std::vector<Bounds> textBoxes(const PageText &page, int first, int last) 
         const auto &c = page.characters[i];
         if (!c.visible)
             continue;
+        auto box = rotateTextBox(c.box, (4 - page.rotation) & 3);
         // Join glyphs on one line; keep columns and rotated runs separate.
         if (!boxes.empty() &&
-            std::min(boxes.back().b, c.box.b) - std::max(boxes.back().t, c.box.t) >
-                .3 * std::min(boxes.back().b - boxes.back().t, c.box.b - c.box.t) &&
-            c.box.l >= boxes.back().l && c.box.l <= boxes.back().r + 8)
+            std::min(boxes.back().b, box.b) - std::max(boxes.back().t, box.t) >
+                .3 * std::min(boxes.back().b - boxes.back().t, box.b - box.t) &&
+            box.l >= boxes.back().l && box.l <= boxes.back().r + 8)
         {
-            boxes.back().r = std::max(boxes.back().r, c.box.r);
-            boxes.back().t = std::min(boxes.back().t, c.box.t);
-            boxes.back().b = std::max(boxes.back().b, c.box.b);
+            boxes.back().r = std::max(boxes.back().r, box.r);
+            boxes.back().t = std::min(boxes.back().t, box.t);
+            boxes.back().b = std::max(boxes.back().b, box.b);
         }
         else
-            boxes.push_back(c.box);
+            boxes.push_back(box);
     }
+    if (page.rotation)
+        for (auto &b : boxes) b = rotateTextBox(b, page.rotation);
     return boxes;
 }
 struct TextMatch {

@@ -1,5 +1,6 @@
 #include "storage.hpp"
 #include "app_paths.hpp"
+#include "runtime_trace.hpp"
 #include <fstream>
 #include <future>
 #include <iomanip>
@@ -28,6 +29,7 @@ Storage::Storage(std::filesystem::path root) : root_(std::move(root)) {
                 tasks_.pop_front();
             }
             try {
+                RuntimeStage stage(RuntimeThread::Storage, "storage.task");
                 task();
             } catch (...) {
                 std::lock_guard lock(mutex_);
@@ -137,6 +139,7 @@ void Storage::erase(const std::filesystem::path &path) {
         fileFor(path));
 }
 void Storage::flush() {
+    RuntimeStage stage(RuntimeThread::Ui, "storage.flush.wait");
     auto signal = std::make_shared<std::promise<void>>();
     auto done = signal->get_future();
     {
@@ -177,6 +180,14 @@ std::optional<ViewState> Storage::readView(const std::filesystem::path &path) co
         view.scale > 4 || !std::isfinite(view.scroll) || view.scroll < 0 || !std::isfinite(view.horizontal) ||
         view.horizontal < 0)
         return {};
+    // PBVIEW1 files from earlier versions end after hidden.
+    int turn{};
+    bool spread{}, whole{};
+    if (in >> turn >> spread >> whole && turn >= 0 && turn < 4) {
+        view.rotation = turn;
+        view.spread = spread;
+        view.whole = whole && view.fit;
+    }
     return view;
 }
 void Storage::writeView(const std::filesystem::path &path, ViewState view) {
@@ -187,10 +198,61 @@ void Storage::writeView(const std::filesystem::path &path, ViewState view) {
             std::filesystem::create_directories(file.parent_path());
             std::ostringstream out;
             out << std::setprecision(12) << "PBVIEW1 " << view.page << ' ' << view.scale << ' ' << view.scroll
-                << ' ' << view.horizontal << ' ' << view.fit << ' ' << view.hidden;
+                << ' ' << view.horizontal << ' ' << view.fit << ' ' << view.hidden
+                << ' ' << view.rotation << ' ' << view.spread << ' ' << view.whole;
             persist(file, out.str());
         },
         file);
+}
+std::vector<Bookmark> Storage::readBookmarks(const std::filesystem::path &path) const {
+    auto file = root_.parent_path() / "reading-state" / fileFor(path).filename();
+    file.replace_extension(".pbmarks");
+    {
+        // An immediate reopen must see edits queued behind recovery writes.
+        std::lock_guard lock(mutex_);
+        if (auto i = pendingBookmarks_.find(file); i != pendingBookmarks_.end())
+            return *i->second;
+    }
+    std::error_code ec;
+    if (std::filesystem::file_size(file, ec) > 512 * 1024 || ec)
+        return {};
+    std::ifstream in(file);
+    std::string magic;
+    size_t count{};
+    if (!(in >> magic >> count) || (magic != "PBMARK1" && magic != "PBMARK2") || count > maxBookmarks)
+        return {};
+    std::vector<Bookmark> marks(count);
+    for (auto &m : marks)
+        if (!(in >> m.page >> m.offset >> m.horizontal) || m.page < 0 ||
+            (magic == "PBMARK2" && (!(in >> m.rotation) || m.rotation < 0 || m.rotation > 3)) ||
+            !std::isfinite(m.offset) || !std::isfinite(m.horizontal) || m.horizontal < 0)
+            return {};
+    return marks;
+}
+void Storage::writeBookmarks(const std::filesystem::path &path, std::vector<Bookmark> marks) {
+    auto file = root_.parent_path() / "reading-state" / fileFor(path).filename();
+    file.replace_extension(".pbmarks");
+    auto snapshot = std::make_shared<const std::vector<Bookmark>>(std::move(marks));
+    {
+        std::lock_guard lock(mutex_);
+        pendingBookmarks_[file] = snapshot;
+    }
+    post([this, file, snapshot] {
+        try {
+            std::filesystem::create_directories(file.parent_path());
+            std::ostringstream out;
+            out << std::setprecision(17) << "PBMARK2 " << snapshot->size() << '\n';
+            for (auto m : *snapshot)
+                out << m.page << ' ' << m.offset << ' ' << m.horizontal << ' ' << m.rotation << '\n';
+            persist(file, out.str());
+        } catch (...) {
+            std::lock_guard lock(mutex_);
+            error_ = L"书签写入失败，请检查数据目录权限和磁盘空间。";
+        }
+        std::lock_guard lock(mutex_);
+        if (pendingBookmarks_.at(file) == snapshot)
+            pendingBookmarks_.erase(file);
+    }, file);
 }
 std::vector<std::filesystem::path> Storage::readRecent() const {
     const auto file = root_.parent_path() / "recent.txt";

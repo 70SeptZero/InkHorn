@@ -81,7 +81,7 @@ struct Size {
 struct Color {
     uint8_t r{}, g{}, b{}, a{255};
 };
-enum class Kind { Ink, Marker, Rectangle, Ellipse, Line, Arrow };
+enum class Kind { Ink, Marker, Rectangle, Ellipse, Line, Arrow, Highlight, Underline };
 struct Stroke {
     uint64_t id{};
     int page{};
@@ -98,6 +98,7 @@ struct Bounds {
 double pressureWidth(double pressure, double base, bool valid);
 // Exterior tangents of two round nibs. False when one nib contains the other.
 bool nibTangents(Point a, Point b, std::array<Point, 4> &corners);
+Bounds markupFill(const Stroke &stroke);
 Geometry geometry(const Stroke &stroke);
 Bounds bounds(const Stroke &stroke);
 bool hit(const Stroke &stroke, double x, double y, double tolerance);

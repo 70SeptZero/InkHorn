@@ -11,7 +11,7 @@ int main() {
                                                          std::filesystem::path(L"F:/应用/InkHorn-data"))
             throw std::runtime_error("portable data must follow the executable, not the working directory");
         auto root = std::filesystem::current_path() /
-                    ("recovery-test-" + std::to_string(GetCurrentProcessId())) / "recovery";
+                    ("recovery-test-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64())) / "recovery";
         {
             Storage store(root);
             Recovery data;
@@ -47,6 +47,11 @@ int main() {
                 throw std::runtime_error("saved journal must be removed");
             const std::vector<std::filesystem::path> recent = {
                 data.path, std::filesystem::current_path() / L"含空格路径" / L"阅读 笔记.pdf"};
+            const std::vector<Bookmark> marks{{3, -12.25, 25.4}, {9, 231.95, 0, 3}};
+            store.writeBookmarks(data.path, marks);
+            if (store.readBookmarks(data.path) != marks || !store.readBookmarks(recent.back()).empty())
+                throw std::runtime_error("immediate bookmark reopen and isolation");
+            store.writeView(data.path, {2, 1.5, 400, 0, true, false, 1, true, true});
             store.writeRecent(recent);
             store.flush();
             if (store.readRecent() != recent)
@@ -56,6 +61,24 @@ int main() {
             if (!store.readRecent().empty())
                 throw std::runtime_error("removed recent files must stay removed after persistence");
         }
+        {
+            Storage reopened(root);
+            const auto file = std::filesystem::current_path() / L"未保存笔记.pdf";
+            if (reopened.readBookmarks(file) != std::vector<Bookmark>{{3, -12.25, 25.4}, {9, 231.95, 0, 3}} ||
+                !reopened.readView(file) || reopened.read(file))
+                throw std::runtime_error("bookmark restart independent from recovery and view");
+            auto view = reopened.readView(file);
+            if (view->rotation != 1 || !view->spread || !view->whole)
+                throw std::runtime_error("rotation and spread restart");
+            reopened.writeBookmarks(file, {});
+            reopened.flush();
+            if (!reopened.readBookmarks(file).empty()) throw std::runtime_error("bookmark deletion");
+        }
+        const auto reading = root.parent_path() / "reading-state";
+        for (const auto &file : std::filesystem::directory_iterator(reading))
+            if (file.path().extension() == ".pbview" || file.path().extension() == ".pbmarks")
+                std::filesystem::remove(file.path());
+        std::filesystem::remove(reading);
         std::filesystem::remove(root);
         std::filesystem::remove(root.parent_path() / "recent.txt");
         std::filesystem::remove(root.parent_path());

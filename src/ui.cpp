@@ -8,6 +8,64 @@ Color tintSurface(Color c, double amount) {
     auto mix = [amount](uint8_t value) { return uint8_t(std::round(255 * (1 - amount) + value * amount)); };
     return {mix(c.r), mix(c.g), mix(c.b), 255};
 }
+void readerGlyph(ID2D1RenderTarget *rt, ID2D1SolidColorBrush *brush, ID2D1StrokeStyle *style,
+                 ReaderGlyph glyph, D2D1_RECT_F box, Color c) {
+    brush->SetColor(D2D1::ColorF(c.r / 255.f, c.g / 255.f, c.b / 255.f, c.a / 255.f));
+    float x = (box.left + box.right) / 2, y = (box.top + box.bottom) / 2;
+    auto line = [&](float a, float b, float u, float v) {
+        rt->DrawLine({x + a, y + b}, {x + u, y + v}, brush, 1.6f, style);
+    };
+    auto frame = [&](float l, float t, float w, float h, float radius) {
+        rt->DrawRoundedRectangle(D2D1::RoundedRect({x + l, y + t, x + l + w, y + t + h}, radius, radius),
+                                 brush, 1.5f);
+    };
+    switch (glyph) {
+    case ReaderGlyph::Sidebar:
+        frame(-8, -7, 16, 14, 2);
+        line(-2, -7, -2, 7);
+        break;
+    case ReaderGlyph::Outline:
+        for (float row : {-6.f, 0.f, 6.f}) {
+            line(-8, row, -7, row);
+            line(-3, row, 8, row);
+        }
+        break;
+    case ReaderGlyph::Bookmark:
+        line(-6, -8, 6, -8);
+        for (float side : {-6.f, 6.f}) {
+            line(side, -8, side, 8);
+            line(side, 8, 0, 4);
+        }
+        break;
+    case ReaderGlyph::Thumbnails:
+        for (float i : {-8.f, 2.f})
+            for (float j : {-8.f, 2.f}) frame(i, j, 6, 6, 1);
+        break;
+    case ReaderGlyph::Notes:
+        frame(-8, -8, 16, 14, 3);
+        line(-4, -3, 4, -3);
+        line(-4, 1, 1, 1);
+        line(-4, 6, -4, 9);
+        line(-4, 9, 0, 6);
+        break;
+    case ReaderGlyph::Add:
+        line(-6, 0, 6, 0);
+        line(0, -6, 0, 6);
+        break;
+    case ReaderGlyph::Remove:
+        line(-4, -4, 4, 4);
+        line(-4, 4, 4, -4);
+        break;
+    case ReaderGlyph::Expanded:
+        line(-4, -2, 0, 2);
+        line(0, 2, 4, -2);
+        break;
+    case ReaderGlyph::Collapsed:
+        line(-2, -4, 2, 0);
+        line(2, 0, -2, 4);
+        break;
+    }
+}
 RangeCursor::~RangeCursor() {
     if (cursor_) {
         if (GetCursor() == cursor_)

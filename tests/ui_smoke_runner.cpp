@@ -5,7 +5,9 @@
 // Test real window occlusion without unrelated windows on the user's desktop.
 // The private desktop is never made visible with SwitchDesktop.
 int wmain(int argc, wchar_t **argv) {
-    if (argc != 2) return 2;
+    if (argc != 2 && argc != 3) return 2;
+    const std::wstring flag = argc == 3 ? argv[2] : L"--smoke-test";
+    if (flag != L"--smoke-test" && flag != L"--window-lifecycle-test" && flag != L"--reader-test") return 2;
     const auto name = L"InkHornUiSmoke-" + std::to_wstring(GetCurrentProcessId());
     HDESK desktop = CreateDesktopW(name.c_str(), nullptr, nullptr, 0,
                                    DESKTOP_CREATEWINDOW | DESKTOP_READOBJECTS |
@@ -14,7 +16,7 @@ int wmain(int argc, wchar_t **argv) {
         std::cerr << "CreateDesktop failed: " << GetLastError() << '\n';
         return 2;
     }
-    std::wstring command = L"\"" + std::wstring(argv[1]) + L"\" --smoke-test";
+    std::wstring command = L"\"" + std::wstring(argv[1]) + L"\" " + flag;
     STARTUPINFOW startup{sizeof(startup)};
     startup.lpDesktop = const_cast<wchar_t *>(name.c_str());
     PROCESS_INFORMATION child{};

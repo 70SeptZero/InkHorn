@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <functional>
 #include <mutex>
+#include <map>
 #include <optional>
 #include <thread>
 
@@ -17,10 +18,19 @@ struct Recovery {
     uintmax_t sourceSize{};
     std::vector<Stroke> strokes;
 };
+struct Bookmark {
+    int page{};
+    double offset{}, horizontal{}; // Page units relative to the top of this page.
+    int rotation{};
+    bool operator==(const Bookmark &) const = default;
+};
+inline constexpr size_t maxBookmarks = 4096;
 struct ViewState {
     int page{};
     double scale{1}, scroll{}, horizontal{};
     bool fit{true}, hidden{};
+    int rotation{};
+    bool spread{}, whole{};
 };
 class Storage {
   public:
@@ -35,6 +45,8 @@ class Storage {
     std::string readSettings() const;
     void writeSettings(std::string);
     std::optional<ViewState> readView(const std::filesystem::path &) const;
+    std::vector<Bookmark> readBookmarks(const std::filesystem::path &) const;
+    void writeBookmarks(const std::filesystem::path &, std::vector<Bookmark>);
     void writeView(const std::filesystem::path &, ViewState);
     std::vector<std::filesystem::path> readRecent() const;
     void writeRecent(const std::vector<std::filesystem::path> &);
@@ -50,6 +62,7 @@ class Storage {
         std::chrono::steady_clock::time_point first{}, due{};
     };
     std::deque<Task> tasks_;
+    std::map<std::filesystem::path, std::shared_ptr<const std::vector<Bookmark>>> pendingBookmarks_;
     std::thread worker_;
     bool stop_{};
     std::wstring error_;

@@ -70,10 +70,25 @@ bool nibTangents(Point a, Point b, std::array<Point, 4> &corners) {
                 {b.x + rb * mx, b.y + rb * my, 0}, {a.x + ra * mx, a.y + ra * my, 0}}};
     return true;
 }
+Bounds markupFill(const Stroke &s) {
+    auto a = s.points.front(), z = s.points.back();
+    Bounds box{std::min(a.x,z.x), std::min(a.y,z.y), std::max(a.x,z.x), std::max(a.y,z.y)};
+    if (s.kind == Kind::Underline) {
+        if (a.x < z.x && a.y < z.y) box.t = std::max(box.t, box.b - s.width);
+        else if (a.x > z.x && a.y < z.y) box.r = std::min(box.r, box.l + s.width);
+        else if (a.x > z.x && a.y > z.y) box.b = std::min(box.b, box.t + s.width);
+        else box.l = std::max(box.l, box.r - s.width);
+    }
+    return box;
+}
 Geometry geometry(const Stroke &s) {
     Geometry g;
     if (s.points.empty())
         return g;
+    if (s.kind == Kind::Highlight || s.kind == Kind::Underline) {
+        auto b = markupFill(s);
+        return {{{b.l, b.t}, {b.r, b.t}, {b.r, b.b}, {b.l, b.b}}};
+    }
     std::vector<Point> path(s.points.begin(), s.points.end());
     bool closed = false;
     if (s.kind == Kind::Rectangle && path.size() > 1) {
@@ -135,7 +150,8 @@ Bounds bounds(const Stroke &s) {
     return b;
 }
 bool hit(const Stroke &s, double x, double y, double tolerance) {
-    if (s.kind == Kind::Rectangle || s.kind == Kind::Ellipse || s.kind == Kind::Arrow) {
+    if (s.kind == Kind::Rectangle || s.kind == Kind::Ellipse || s.kind == Kind::Arrow ||
+        s.kind == Kind::Highlight || s.kind == Kind::Underline) {
         auto b = bounds(s);
         return x >= b.l - tolerance && x <= b.r + tolerance && y >= b.t - tolerance && y <= b.b + tolerance;
     }
@@ -153,7 +169,8 @@ bool hitSweep(const Stroke &s, Point from, Point to, double tolerance) {
     if (std::max(from.x, to.x) + tolerance < box.l || std::min(from.x, to.x) - tolerance > box.r ||
         std::max(from.y, to.y) + tolerance < box.t || std::min(from.y, to.y) - tolerance > box.b)
         return false;
-    if (s.kind == Kind::Rectangle || s.kind == Kind::Ellipse || s.kind == Kind::Arrow) {
+    if (s.kind == Kind::Rectangle || s.kind == Kind::Ellipse || s.kind == Kind::Arrow ||
+        s.kind == Kind::Highlight || s.kind == Kind::Underline) {
         if (hit(s, from.x, from.y, tolerance) || hit(s, to.x, to.y, tolerance))
             return true;
         const Point corners[] = {{box.l - tolerance, box.t - tolerance},
@@ -199,7 +216,7 @@ bool decode(const std::string &str, Stroke &result) {
     int kind, r, g, b, a;
     size_t n;
     if (!(in >> magic >> s.id >> s.page >> kind >> r >> g >> b >> a >> s.width >> n) || magic != "PB1" ||
-        kind < 0 || kind > 5 || n == 0 || n > 200000 || s.page < 0 || !std::isfinite(s.width) ||
+        kind < 0 || kind > 7 || (kind >= 6 && n != 2) || n == 0 || n > 200000 || s.page < 0 || !std::isfinite(s.width) ||
         s.width <= 0 || s.width > 1000)
         return false;
     for (int c : {r, g, b, a})
@@ -216,6 +233,8 @@ bool decode(const std::string &str, Stroke &result) {
             return false;
         s.points.push_back(p);
     }
+    if (kind >= 6 && (s.points.front().x == s.points.back().x || s.points.front().y == s.points.back().y))
+        return false;
     in >> std::ws;
     if (!in.eof())
         return false;
